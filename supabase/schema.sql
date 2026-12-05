@@ -205,6 +205,19 @@ end $$;
 create trigger members_keep_an_adult before delete on public.members
   for each row execute function public.members_keep_an_adult();
 
+-- Only accept real time zone names (e.g. 'Asia/Kuala_Lumpur'), so the reminder job
+-- can always work out the household's local time.
+create or replace function public.households_check_timezone()
+returns trigger language plpgsql set search_path = '' as $$
+begin
+  if not exists (select 1 from pg_catalog.pg_timezone_names where name = new.timezone) then
+    raise exception 'Unknown time zone: %', new.timezone;
+  end if;
+  return new;
+end $$;
+create trigger households_check_timezone before insert or update of timezone on public.households
+  for each row execute function public.households_check_timezone();
+
 -- ---------- Actions the app calls (RPC) ----------
 
 -- First adult creates the household and becomes its first member.
@@ -259,6 +272,10 @@ begin
   if exists (select 1 from public.members where household_id = inv.household_id
              and user_id = auth.uid() and id <> mem.id) then
     raise exception 'This device is already in that household as someone else.';
+  end if;
+  if mem.user_id is distinct from auth.uid() then
+    -- a new device replaces the old one: the old phone must stop getting this person's notifications
+    delete from public.push_subscriptions where member_id = mem.id;
   end if;
   update public.members set user_id = auth.uid() where id = mem.id;   -- replaces any old device
   update public.invites set used_at = now() where id = inv.id;

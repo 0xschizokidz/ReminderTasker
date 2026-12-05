@@ -9,6 +9,7 @@ You'll need about 45 minutes, a laptop with Node.js 18 or later (only for making
 |---|---|
 | `web/` | The app itself. You upload this folder to a free host |
 | `supabase/schema.sql` | The database tables and security rules. You run it once |
+| `supabase/update-01.sql` | A small fix for a database set up before 5 Dec 2026. Skip it on a new project |
 | `supabase/functions/send-reminders/index.ts` | The reminder job, which sends the notifications |
 | `supabase/cron.sql` | Runs the reminder job every minute |
 | `tools/push.js` | Makes notification keys and sends test pushes (the same tool as the notification test kit) |
@@ -30,6 +31,7 @@ Never put the private key, the CRON_SECRET or the Supabase `service_role` key in
 ## 1. Create the Supabase project
 1. Go to supabase.com and create a new project. Pick the **Southeast Asia (Singapore)** region, which is closest to Malaysia. Save the database password somewhere safe.
 2. Go to **SQL Editor → New query**. Paste all of `supabase/schema.sql` and click **Run**. You should see "Success".
+   *Already ran an older `schema.sql`?* Don't run it again. Instead paste `supabase/update-01.sql` into a new query and click **Run**, then redeploy the reminder function (step 4) with the latest `index.ts`.
 
 ## 2. Sign-in settings (Authentication)
 1. **Email codes:** go to **Authentication → Emails (Templates) → Magic Link**. Add `{{ .Token }}` to the email body, for example `Your sign-in code is {{ .Token }}`. The app signs adults in with a typed code. A link would open in Safari instead of the Home Screen app on iPhone and wouldn't sign the app in.

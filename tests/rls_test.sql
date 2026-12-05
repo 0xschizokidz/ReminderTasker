@@ -32,6 +32,10 @@ update shopping_items set checked=true where id=:'s1';
 select public.assert((select checked_by from shopping_items where id=:'s1') = :'mum'::uuid,'checked_by');
 select public.expect_error($$update members set role='adult' where display_name='Khayla'$$,'cannot change role directly');
 select public.expect_error($$delete from members where display_name='Mum'$$,'last adult with device');
+select public.expect_error(format($$update households set timezone='Mars/Olympus' where id=%L$$, :'hh'),'unknown time zone rejected');
+update households set timezone='Europe/London' where id=:'hh';
+select public.assert((select timezone from households where id=:'hh')='Europe/London','real time zone accepted');
+update households set timezone='Asia/Kuala_Lumpur' where id=:'hh';
 reset role;
 
 -- Stranger E signs up, creates own household; must not see Mum's
@@ -66,7 +70,39 @@ select public.assert((select display_name from members where id=:'kid')='Khay','
 update members set display_name='Boss' where id=:'mum'; -- 0 rows
 select public.save_push_subscription(:'hh','https://push.example/abc','p','a','ua');
 select public.assert((select count(*) from push_subscriptions)=1,'kid sees own sub');
+-- signing out removes this device's subscription (what the app does on sign-out)
+delete from push_subscriptions where endpoint='https://push.example/abc';
+select public.assert((select count(*) from push_subscriptions)=0,'kid can remove own sub');
+select public.save_push_subscription(:'hh','https://push.example/abc','p','a','ua');
 reset role;
+
+-- Kid gets a new phone: Mum makes a new code, the new device redeems it,
+-- and the old phone's subscription is dropped so it stops getting her notifications.
+insert into auth.users values ('00000000-0000-0000-0000-0000000000c2');
+select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-00000000000a',false), set_config('request.jwt.claims','{"is_anonymous":false}',false);
+set role authenticated;
+select public.create_invite(:'kid') as kidcode2 \gset
+reset role;
+select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-0000000000c2',false), set_config('request.jwt.claims','{"is_anonymous":true}',false);
+set role authenticated;
+select public.redeem_invite(:'kidcode2');
+reset role;
+select public.assert((select count(*) from push_subscriptions where member_id=:'kid')=0,'old phone sub dropped on re-link');
+select public.assert((select user_id from members where id=:'kid')='00000000-0000-0000-0000-0000000000c2'::uuid,'kid now on new phone');
+-- the same device redeeming a fresh code keeps its subscription
+select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-0000000000c2',false);
+set role authenticated;
+select public.save_push_subscription(:'hh','https://push.example/new','p','a','ua');
+reset role;
+select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-00000000000a',false), set_config('request.jwt.claims','{"is_anonymous":false}',false);
+set role authenticated;
+select public.create_invite(:'kid') as kidcode3 \gset
+reset role;
+select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-0000000000c2',false), set_config('request.jwt.claims','{"is_anonymous":true}',false);
+set role authenticated;
+select public.redeem_invite(:'kidcode3');
+reset role;
+select public.assert((select count(*) from push_subscriptions where member_id=:'kid')=1,'same device keeps sub');
 
 -- Dad signs in by email and joins
 select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-00000000000b',false), set_config('request.jwt.claims','{"is_anonymous":false}',false);

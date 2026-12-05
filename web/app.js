@@ -6,7 +6,7 @@
 
   var CFG = window.APP_CONFIG || {};
   var APP_NAME = CFG.APP_NAME || 'Family';
-  var VERSION = 'mvp-1';
+  var VERSION = 'mvp-2';
   var COLORS = ['#B9A8FF', '#FF8A7A', '#3DCBA8', '#FFC93C', '#7FC8F8', '#F7A8D8', '#A8E06C', '#FFB36B'];
 
   if (!window.supabase || !/^https:\/\//.test(CFG.SUPABASE_URL || '') || /CHANGE-ME/.test(CFG.SUPABASE_URL + CFG.SUPABASE_ANON_KEY)) {
@@ -230,12 +230,31 @@
   }
 
   // ---------- auth ----------
+  // Stop this device getting notifications: remove its saved subscription from the
+  // database (while still signed in, so the delete is allowed) and unsubscribe locally.
+  function forgetPush() {
+    if (!('serviceWorker' in navigator) || !('PushManager' in window)) return Promise.resolve();
+    return navigator.serviceWorker.getRegistration().then(function (reg) {
+      return reg ? reg.pushManager.getSubscription() : null;
+    }).then(function (s) {
+      if (!s) return;
+      var drop = S.session
+        ? sb.from('push_subscriptions').delete().eq('endpoint', s.endpoint).then(function () {}, function () {})
+        : Promise.resolve();
+      return drop.then(function () { return s.unsubscribe(); });
+    }).catch(function () { /* best effort */ }).then(function () {
+      S.pushState = 'off'; LS.del('push');
+    });
+  }
+
   function signOut() {
     if (S.channel) { sb.removeChannel(S.channel); S.channel = null; }
     LS.del('cache'); LS.del('outbox'); S.outbox = [];
     S.hh = null; S.me = null; S.members = []; S.tasks = []; S.items = [];
     setAuthStep('start');
-    return sb.auth.signOut().catch(function () {}).then(function () { S.session = null; S.view = 'auth'; render(); });
+    return forgetPush().then(function () {
+      return sb.auth.signOut().catch(function () {});
+    }).then(function () { S.session = null; S.view = 'auth'; render(); });
   }
   function setAuthStep(step) { S.authStep = step; LS.set('authStep', step); }
 

@@ -141,7 +141,7 @@ Deno.serve(async (req) => {
     return new Response('VAPID secrets missing', { status: 500 });
   }
 
-  const stats = { reminders: 0, summaries: 0, sent: 0, failed: 0, expiredSubs: 0, skippedStale: 0 };
+  const stats = { reminders: 0, summaries: 0, sent: 0, failed: 0, expiredSubs: 0, skippedStale: 0, householdErrors: 0 };
   const subsCache = new Map<string, Sub[]>();
 
   async function subsFor(memberIds: string[]): Promise<Sub[]> {
@@ -196,14 +196,27 @@ Deno.serve(async (req) => {
   // ---- 2. Morning summary ----
   const { data: households } = await db.from('households')
     .select('id, timezone, morning_summary_time, last_summary_on').eq('morning_summary_enabled', true);
+  // Each household is handled on its own, so one household's problem (e.g. a bad
+  // time zone) can't stop the other households' summaries.
   for (const h of households ?? []) {
+    try {
+      await morningSummary(h);
+    } catch (e) {
+      stats.householdErrors++;
+      console.error('morning summary failed', h.id, String(e));
+    }
+  }
+
+  return new Response(JSON.stringify(stats), { headers: { 'Content-Type': 'application/json' } });
+
+  async function morningSummary(h: { id: string; timezone: string; morning_summary_time: string; last_summary_on: string | null }) {
     const now = localNow(h.timezone);
     const start = toMinutes(h.morning_summary_time);
-    if (now.minutes < start || now.minutes > start + 120) continue;           // only within 2 h of the set time
-    if (h.last_summary_on && h.last_summary_on >= now.date) continue;
+    if (now.minutes < start || now.minutes > start + 120) return;           // only within 2 h of the set time
+    if (h.last_summary_on && h.last_summary_on >= now.date) return;
     const { data: won } = await db.from('households').update({ last_summary_on: now.date })
       .eq('id', h.id).or(`last_summary_on.is.null,last_summary_on.lt.${now.date}`).select('id');
-    if (!won?.length) continue;                                               // another run already sent it
+    if (!won?.length) return;                                                 // another run already sent it
 
     const [{ data: members }, { data: tasks }] = await Promise.all([
       db.from('members').select('id, display_name').eq('household_id', h.id).not('user_id', 'is', null),
@@ -226,6 +239,4 @@ Deno.serve(async (req) => {
       });
     }
   }
-
-  return new Response(JSON.stringify(stats), { headers: { 'Content-Type': 'application/json' } });
 });
