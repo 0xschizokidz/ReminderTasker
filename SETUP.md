@@ -95,7 +95,7 @@ About a minute later, run `select status_code, content from net._http_response o
 | 8 | Set the morning summary to a time 2 minutes away (Family tab) | Each person with tasks today gets one summary. People with nothing get none |
 | 9 | Leave a task overdue | It moves to a calm "Earlier" list. No notification, no red |
 | 10 | On a kid's phone, open Family | Kids can't add people or change settings |
-| 11 | **Upcoming** tab: tap **+ Add something coming up**, choose tomorrow, a time 1 hour and 3 minutes from now, and **Remind me: 1 hour before** | It's listed under This week (or Next week) with "🔔 1 hour before", and the notification arrives in about 3 minutes |
+| 11 | **Upcoming** tab: tap **+ Add something coming up**, choose **tomorrow**, a time **3 minutes from now**, and **Remind me: 1 day before** | It's listed under This week (or Next week) with "🔔 1 day before", and the notification arrives in about 3 minutes |
 | 12 | Add something for a date already this week with **1 week before** | You're told that time has passed, and no reminder is set |
 | 13 | As a parent, **Chores** tab: pick a kid, tap **+ Add a chore**, choose some days, Add | It shows in the kid's weekly timetable on the right days, on every phone |
 | 14 | On the kid's phone, tick today's chore on **Today** (or in the timetable) | It turns green on every phone. The kid can't add or change chores, or tick someone else's |
@@ -109,6 +109,7 @@ About a minute later, run `select status_code, content from net._http_response o
 - When you add a time to a task that had no time and no reminder, **Remind me** switches to "At the time" (as before), unless you've already picked something.
 - **Streak** means days in a row on which the family finished at least one task.
 - **Stars** are not shown yet. You chose to start chores without them; the star values (FR-23) can be decided once you've seen the kids use it.
+- **No Mic button** (your call, 6 Dec 2026): the family won't use it. Anyone whose keyboard has a microphone can still speak into any box.
 - **Themes** (added at your request): Sunny (default), Midnight (black, clean), Rose (blush pink), Pixel (blocky game style) and Kawaii (pastel and cute). Each person picks one under **Family → Your theme**; it only changes that phone. Pixel and Kawaii are original designs in those styles, not copies of any game's or brand's characters or look.
 - **Bottom nav** shows Today, Chores, Upcoming, Shopping and Family. The shopping count is a small badge so five tabs fit.
 - **Chores** (added at your request): a parent sets a chore once with its weekdays (Every day / Weekdays / Weekends shortcuts) and an optional time. Each kid sees a Monday-to-Sunday timetable and can step back or forward a week.

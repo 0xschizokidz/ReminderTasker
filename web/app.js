@@ -6,7 +6,7 @@
 
   var CFG = window.APP_CONFIG || {};
   var APP_NAME = CFG.APP_NAME || 'Family';
-  var VERSION = 'mvp-5';
+  var VERSION = 'mvp-6';
   var COLORS = ['#B9A8FF', '#FF8A7A', '#3DCBA8', '#FFC93C', '#7FC8F8', '#F7A8D8', '#A8E06C', '#FFB36B'];
   // Looks each person can pick for their own phone (styles.css has the details).
   // mini = colours for the little preview; bar = the phone's status bar colour.
@@ -593,7 +593,7 @@
     return '<div class="pills" aria-label="Who is it for">' + who + '</div>' +
       '<div class="pills" aria-label="Common tasks">' + common + '</div>' +
       '<form class="bar" data-form="add-task" autocomplete="off"><input id="add-task" name="title" maxlength="120" placeholder="Add a task" aria-label="Add a task" enterkeyhint="done">' +
-      '<button type="button" class="btn white" data-act="mic" aria-label="Dictate">Mic</button><button class="btn">Add</button></form>';
+      '<button class="btn">Add</button></form>';
   }
 
   function viewShopping() {
@@ -620,7 +620,7 @@
   }
   function dockShopping() {
     return '<form class="bar" data-form="add-item" autocomplete="off"><input id="add-item" name="name" maxlength="80" placeholder="Add item, e.g. Milk x2" aria-label="Add item" enterkeyhint="done">' +
-      '<button type="button" class="btn white" data-act="mic" aria-label="Dictate">Mic</button><button class="btn">Add</button></form>';
+      '<button class="btn">Add</button></form>';
   }
 
   function viewFamily() {
@@ -979,11 +979,6 @@
     'toggle-earlier': function () { S.showEarlier = !S.showEarlier; render(); },
     'for': function (el) { S.forWho = el.getAttribute('data-id') || null; render(); },
     'quick': function (el) { addTask(el.getAttribute('data-title')); toast('Added "' + el.getAttribute('data-title') + '"'); },
-    'mic': function () {
-      var i = document.getElementById('add-task') || document.getElementById('add-item');
-      if (i) i.focus();
-      toast('Tap the microphone on your keyboard to speak.');
-    },
     'toggle-item': function (el) {
       var id = el.getAttribute('data-id');
       var it = S.items.filter(function (i) { return i.id === id; })[0];
