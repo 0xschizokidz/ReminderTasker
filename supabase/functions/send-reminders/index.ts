@@ -1,0 +1,231 @@
+// Supabase Edge Function: send-reminders
+// Runs every minute (scheduled by cron.sql). Sends only two kinds of notification:
+//   1. the daily morning summary (per household, at morning_summary_time)
+//   2. set-time reminders (tasks whose remind_at has arrived)
+// Nothing else: no overdue, repeat or on-assignment notifications.
+//
+// Secrets to set in Supabase > Edge Functions > Secrets:
+//   VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, VAPID_SUBJECT (mailto:...), CRON_SECRET
+// SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are provided automatically.
+
+import { createClient } from 'npm:@supabase/supabase-js@2';
+
+// ===== webpush start (RFC 8291 encryption + RFC 8292 VAPID, Web Crypto only) =====
+const enc = new TextEncoder();
+
+function b64u(bytes: Uint8Array): string {
+  let s = '';
+  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function unb64u(str: string): Uint8Array {
+  const s = str.replace(/-/g, '+').replace(/_/g, '/');
+  const bin = atob(s + '='.repeat((4 - (s.length % 4)) % 4));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+function concat(...parts: Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let o = 0;
+  for (const p of parts) { out.set(p, o); o += p.length; }
+  return out;
+}
+async function hmac(key: Uint8Array, data: Uint8Array): Promise<Uint8Array> {
+  const k = await crypto.subtle.importKey('raw', key, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return new Uint8Array(await crypto.subtle.sign('HMAC', k, data));
+}
+
+export async function encryptPayload(
+  plaintext: string, p256dh: string, auth: string,
+  opts: { salt?: string; asPrivate?: { d: string; x: string; y: string } } = {},
+): Promise<{ body: Uint8Array; debug: Record<string, Uint8Array> }> {
+  const uaPublic = unb64u(p256dh);
+  const authSecret = unb64u(auth);
+  if (uaPublic.length !== 65 || authSecret.length !== 16) throw new Error('bad subscription keys');
+
+  let asPrivKey: CryptoKey, asPublic: Uint8Array;
+  if (opts.asPrivate) {
+    const { d, x, y } = opts.asPrivate;
+    asPrivKey = await crypto.subtle.importKey('jwk', { kty: 'EC', crv: 'P-256', d, x, y, ext: true },
+      { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
+    asPublic = concat(new Uint8Array([4]), unb64u(x), unb64u(y));
+  } else {
+    const pair = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']) as CryptoKeyPair;
+    asPrivKey = pair.privateKey;
+    asPublic = new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey));
+  }
+  const uaKey = await crypto.subtle.importKey('raw', uaPublic, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+  const ecdhSecret = new Uint8Array(await crypto.subtle.deriveBits({ name: 'ECDH', public: uaKey }, asPrivKey, 256));
+
+  const prkKey = await hmac(authSecret, ecdhSecret);
+  const keyInfo = concat(enc.encode('WebPush: info\0'), uaPublic, asPublic);
+  const ikm = await hmac(prkKey, concat(keyInfo, new Uint8Array([1])));
+  const salt = opts.salt ? unb64u(opts.salt) : crypto.getRandomValues(new Uint8Array(16));
+  const prk = await hmac(salt, ikm);
+  const cek = (await hmac(prk, concat(enc.encode('Content-Encoding: aes128gcm\0'), new Uint8Array([1])))).slice(0, 16);
+  const nonce = (await hmac(prk, concat(enc.encode('Content-Encoding: nonce\0'), new Uint8Array([1])))).slice(0, 12);
+
+  const aesKey = await crypto.subtle.importKey('raw', cek, { name: 'AES-GCM' }, false, ['encrypt']);
+  const cipher = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce, tagLength: 128 },
+    aesKey, concat(enc.encode(plaintext), new Uint8Array([2]))));
+  const header = concat(salt, new Uint8Array([0, 0, 16, 0]), new Uint8Array([asPublic.length]), asPublic); // rs = 4096
+  return { body: concat(header, cipher), debug: { ecdhSecret, prkKey, ikm, prk, cek, nonce } };
+}
+
+export async function vapidHeader(endpoint: string, subject: string, publicKey: string, privateKey: string): Promise<string> {
+  const pub = unb64u(publicKey);
+  const key = await crypto.subtle.importKey('jwk', {
+    kty: 'EC', crv: 'P-256', d: privateKey, x: b64u(pub.slice(1, 33)), y: b64u(pub.slice(33, 65)), ext: true,
+  }, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
+  const head = b64u(enc.encode(JSON.stringify({ typ: 'JWT', alg: 'ES256' })));
+  const claims = b64u(enc.encode(JSON.stringify({
+    aud: new URL(endpoint).origin, exp: Math.floor(Date.now() / 1000) + 12 * 3600, sub: subject,
+  })));
+  const sig = new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, enc.encode(head + '.' + claims)));
+  return `vapid t=${head}.${claims}.${b64u(sig)}, k=${publicKey}`;
+}
+
+export async function sendPush(
+  sub: { endpoint: string; p256dh: string; auth: string },
+  payload: Record<string, unknown>,
+  vapid: { publicKey: string; privateKey: string; subject: string },
+): Promise<number> {
+  const { body } = await encryptPayload(JSON.stringify(payload), sub.p256dh, sub.auth);
+  const res = await fetch(sub.endpoint, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/octet-stream',
+      'Content-Encoding': 'aes128gcm',
+      TTL: '3600',
+      Urgency: 'normal',
+      Authorization: await vapidHeader(sub.endpoint, vapid.subject, vapid.publicKey, vapid.privateKey),
+    },
+    body,
+  });
+  await res.body?.cancel();
+  return res.status;
+}
+// ===== webpush end =====
+
+type Sub = { id: string; member_id: string; endpoint: string; p256dh: string; auth: string };
+
+function localNow(timeZone: string): { date: string; minutes: number } {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-CA', {
+    timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  }).formatToParts(new Date()).map((p) => [p.type, p.value]));
+  return { date: `${parts.year}-${parts.month}-${parts.day}`, minutes: Number(parts.hour) * 60 + Number(parts.minute) };
+}
+function toMinutes(t: string): number {
+  const [h, m] = t.split(':').map(Number);
+  return h * 60 + m;
+}
+function listTitles(titles: string[]): string {
+  if (titles.length <= 3) return titles.join(', ');
+  return `${titles.slice(0, 3).join(', ')} and ${titles.length - 3} more`;
+}
+
+Deno.serve(async (req) => {
+  const secret = Deno.env.get('CRON_SECRET');
+  if (!secret || req.headers.get('x-cron-secret') !== secret) return new Response('unauthorised', { status: 401 });
+
+  const db = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!, {
+    auth: { persistSession: false },
+  });
+  const vapid = {
+    publicKey: Deno.env.get('VAPID_PUBLIC_KEY') ?? '',
+    privateKey: Deno.env.get('VAPID_PRIVATE_KEY') ?? '',
+    subject: Deno.env.get('VAPID_SUBJECT') ?? '',
+  };
+  if (!vapid.publicKey || !vapid.privateKey || !/^(mailto:|https:\/\/)/.test(vapid.subject)) {
+    return new Response('VAPID secrets missing', { status: 500 });
+  }
+
+  const stats = { reminders: 0, summaries: 0, sent: 0, failed: 0, expiredSubs: 0, skippedStale: 0 };
+  const subsCache = new Map<string, Sub[]>();
+
+  async function subsFor(memberIds: string[]): Promise<Sub[]> {
+    const missing = memberIds.filter((id) => !subsCache.has(id));
+    if (missing.length) {
+      const { data } = await db.from('push_subscriptions').select('id, member_id, endpoint, p256dh, auth').in('member_id', missing);
+      for (const id of missing) subsCache.set(id, []);
+      for (const s of (data ?? []) as Sub[]) subsCache.get(s.member_id)!.push(s);
+    }
+    return memberIds.flatMap((id) => subsCache.get(id) ?? []);
+  }
+
+  async function notify(memberIds: string[], payload: Record<string, unknown>) {
+    for (const sub of await subsFor(memberIds)) {
+      try {
+        const status = await sendPush(sub, payload, vapid);
+        if (status >= 200 && status < 300) stats.sent++;
+        else if (status === 404 || status === 410) {
+          stats.expiredSubs++;
+          await db.from('push_subscriptions').delete().eq('id', sub.id);
+        } else { stats.failed++; console.error('push failed', status, new URL(sub.endpoint).host); }
+      } catch (e) { stats.failed++; console.error('push error', String(e)); }
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+
+  // ---- 1. Set-time reminders ----
+  // Claim due rows first (so two overlapping runs never double-send).
+  const { data: claimed } = await db.from('tasks')
+    .update({ reminded_at: nowIso })
+    .eq('status', 'open').is('reminded_at', null).lte('remind_at', nowIso)
+    .select('id, household_id, title, assignee_id, remind_at');
+  for (const t of claimed ?? []) {
+    // Don't fire reminders that are more than 2 hours late (e.g. after downtime).
+    if (Date.now() - new Date(t.remind_at).getTime() > 2 * 3600 * 1000) { stats.skippedStale++; continue; }
+    let recipients: string[];
+    if (t.assignee_id) recipients = [t.assignee_id];
+    else {
+      const { data: ms } = await db.from('members').select('id').eq('household_id', t.household_id);
+      recipients = (ms ?? []).map((m) => m.id);
+    }
+    stats.reminders++;
+    await notify(recipients, {
+      title: t.assignee_id ? 'Reminder' : 'Up for grabs',
+      body: t.title,
+      url: './',
+      tag: `task-${t.id}`,
+    });
+  }
+
+  // ---- 2. Morning summary ----
+  const { data: households } = await db.from('households')
+    .select('id, timezone, morning_summary_time, last_summary_on').eq('morning_summary_enabled', true);
+  for (const h of households ?? []) {
+    const now = localNow(h.timezone);
+    const start = toMinutes(h.morning_summary_time);
+    if (now.minutes < start || now.minutes > start + 120) continue;           // only within 2 h of the set time
+    if (h.last_summary_on && h.last_summary_on >= now.date) continue;
+    const { data: won } = await db.from('households').update({ last_summary_on: now.date })
+      .eq('id', h.id).or(`last_summary_on.is.null,last_summary_on.lt.${now.date}`).select('id');
+    if (!won?.length) continue;                                               // another run already sent it
+
+    const [{ data: members }, { data: tasks }] = await Promise.all([
+      db.from('members').select('id, display_name').eq('household_id', h.id).not('user_id', 'is', null),
+      db.from('tasks').select('title, assignee_id, due_on').eq('household_id', h.id).eq('status', 'open')
+        .or(`due_on.is.null,due_on.eq.${now.date}`),
+    ]);
+    const grabs = (tasks ?? []).filter((t) => !t.assignee_id).length;
+    for (const m of members ?? []) {
+      const mine = (tasks ?? []).filter((t) => t.assignee_id === m.id).map((t) => t.title);
+      if (!mine.length && !grabs) continue;                                   // nothing to say: stay quiet
+      const parts = [];
+      if (mine.length) parts.push(`Today: ${listTitles(mine)}`);
+      if (grabs) parts.push(`${grabs} up for grabs`);
+      stats.summaries++;
+      await notify([m.id], {
+        title: `Morning, ${m.display_name}!`,
+        body: parts.join(' · '),
+        url: './',
+        tag: `summary-${now.date}`,
+      });
+    }
+  }
+
+  return new Response(JSON.stringify(stats), { headers: { 'Content-Type': 'application/json' } });
+});

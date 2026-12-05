@@ -1,0 +1,81 @@
+const { chromium } = require('playwright');
+const fs = require('fs');
+const MOCK = fs.readFileSync(__dirname + '/mock-supabase.js', 'utf8');
+const URL = process.env.APP_URL || 'http://localhost:8766/';  // serve tests/webtest (copy of web/ with test config)
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+(async () => {
+  const b = await chromium.launch();
+  const ctx = await b.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 });
+  await ctx.route('https://cdn.jsdelivr.net/**', r => r.fulfill({ body: MOCK, contentType: 'application/javascript' }));
+  await ctx.route('https://fonts.googleapis.com/**', r => r.fulfill({ body: '', contentType: 'text/css' }));
+  const errs = [];
+  const p = await ctx.newPage(); p.on('pageerror', e => errs.push('p1 ' + e.message));
+  await p.goto(URL); await sleep(500);
+  await p.screenshot({ path: 'shot-0-signin.png' });
+  await p.click('text=Sign in with email');
+  await p.fill('input[name=email]', 'izzah@example.com'); await p.click('text=Email me a code'); await sleep(200);
+  await p.fill('input[name=code]', '000000'); await p.click('button:has-text("Sign in")'); await sleep(200);
+  console.log('wrong code toast:', await p.textContent('#toast'));
+  await p.fill('input[name=code]', '123456'); await p.click('button:has-text("Sign in")'); await sleep(400);
+  await p.fill('input[name=hh]', 'Rahman family'); await p.fill('input[name=me]', 'Mum'); await p.click('button:has-text("Create")'); await sleep(500);
+  console.log('header:', await p.textContent('h1'));
+  // add tasks
+  await p.click('button[data-act=quick][data-title=Rubbish]'); await sleep(200);
+  await p.fill('#add-task', 'Call the plumber'); await p.press('#add-task', 'Enter'); await sleep(200);
+  console.log('add box cleared:', JSON.stringify(await p.inputValue('#add-task')));
+  await p.click('button[data-act=for]:has-text("Mum")');
+  await p.fill('#add-task', 'Pay electricity bill'); await p.click('form[data-form=add-task] button:has-text("Add")'); await sleep(300);
+  console.log('grabs:', await p.$$eval('.card.grab .t', e => e.map(x => x.textContent)));
+  await p.click('.card.grab:has-text("Rubbish") button:has-text("Grab it")'); await sleep(300);
+  await p.click('.card:has-text("Rubbish") .chk'); await sleep(300);
+  console.log('progress:', await p.textContent('.progress'));
+  // edit task: set tomorrow + time
+  await p.click('.card.grab:has-text("Call the plumber") .body'); await sleep(200);
+  await p.click('button[data-act=set-day]:has-text("Tomorrow")'); await p.fill('input[name=due_time]', '10:00');
+  await p.screenshot({ path: 'shot-3-edit.png' });
+  await p.click('form[data-form=task] button:has-text("Save")'); await sleep(300);
+  console.log('coming up:', await p.textContent('button[data-act=toggle-later]'));
+  await sleep(500);
+  const db = await p.evaluate(() => JSON.parse(localStorage.getItem('mockdb')));
+  const pl = db.tasks.find(t => t.title === 'Call the plumber');
+  console.log('server plumber:', pl.due_on, pl.due_time, pl.remind_at ? 'remind set' : 'no remind');
+  await p.screenshot({ path: 'shot-1-today.png' });
+
+  // second phone (same account) for live updates
+  const p2 = await ctx.newPage(); p2.on('pageerror', e => errs.push('p2 ' + e.message));
+  await p2.goto(URL); await sleep(700);
+  await p.click('button[data-tab=shopping]'); await p2.click('button[data-tab=shopping]');
+  await p.fill('#add-item', 'Milk x2'); await p.press('#add-item', 'Enter'); await sleep(150);
+  for (const it of ['Eggs', 'Rice 5kg', 'Bananas']) { await p.fill('#add-item', it); await p.press('#add-item', 'Enter'); await sleep(150); }
+  await sleep(400);
+  console.log('phone 2 sees:', await p2.$$eval('.card .t', e => e.map(x => x.textContent)));
+  await p2.click('.card:has-text("Eggs") .chk'); await sleep(400);
+  console.log('phone 1 trolley:', await p.textContent('.m b'));
+  // offline on phone 1
+  await ctx.setOffline(true); await p.evaluate(() => window.dispatchEvent(new Event('offline')));
+  await p.click('.card:has-text("Milk") .chk'); await sleep(300);
+  console.log('offline banner:', await p.textContent('.banner'));
+  await p.screenshot({ path: 'shot-2-shopping-offline.png' });
+  await ctx.setOffline(false); await p.evaluate(() => window.dispatchEvent(new Event('online'))); await sleep(1200);
+  console.log('after reconnect, phone 2 trolley:', await p2.textContent('.m b'), '| outbox:', await p.evaluate(() => localStorage.getItem('fam.outbox')));
+  await p.screenshot({ path: 'shot-2b-shopping.png' });
+
+  // Family: add kid, get code
+  await p.click('button[data-tab=family]'); await sleep(200);
+  await p.click('text=+ Add a person'); await p.fill('form[data-form=member] input[name=name]', 'Khayla');
+  await p.click('.swatch >> nth=2'); await p.click('form[data-form=member] button:has-text("Add")'); await sleep(400);
+  await p.click('.card:has-text("Khayla") button:has-text("Join code")'); await sleep(300);
+  console.log('code sheet:', (await p.textContent('.sheet')).slice(0, 80));
+  await p.click('.sheet button:has-text("Close")');
+  await p.screenshot({ path: 'shot-4-family.png', fullPage: true });
+  // Kid joins on page 2 after sign out of p1 (same storage): simulate new device
+  await p2.close();
+  await p.click('button[data-act=sign-out]'); await sleep(400);
+  await p.click('text=I have a join code'); await p.fill('input[name=code]', 'kids 2345'); await p.click('button:has-text("Join")'); await sleep(900);
+  console.log('kid header:', await p.textContent('h1'));
+  console.log('kid sees tasks:', await p.$$eval('.card .t', e => e.map(x => x.textContent)));
+  await p.click('button[data-tab=family]'); await sleep(200);
+  console.log('kid sees add-person button:', !!(await p.$('text=+ Add a person')), '| summary form:', !!(await p.$('form[data-form=summary]')));
+  console.log('ERRORS:', errs);
+  await b.close();
+})().catch(e => { console.error('TEST FAILED', e); process.exit(1); });

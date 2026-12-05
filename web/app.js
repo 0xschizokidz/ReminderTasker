@@ -1,0 +1,872 @@
+/* Family app (MVP): tasks + Today, live shopping list, family settings, notifications.
+ * Plain JavaScript, no build step. Data lives in Supabase (see supabase/schema.sql).
+ */
+(function () {
+  'use strict';
+
+  var CFG = window.APP_CONFIG || {};
+  var APP_NAME = CFG.APP_NAME || 'Family';
+  var VERSION = 'mvp-1';
+  var COLORS = ['#B9A8FF', '#FF8A7A', '#3DCBA8', '#FFC93C', '#7FC8F8', '#F7A8D8', '#A8E06C', '#FFB36B'];
+
+  if (!window.supabase || !/^https:\/\//.test(CFG.SUPABASE_URL || '') || /CHANGE-ME/.test(CFG.SUPABASE_URL + CFG.SUPABASE_ANON_KEY)) {
+    document.getElementById('app').innerHTML = '<div class="screen"><h1>Almost there</h1><p>Open <b>config.js</b> and fill in your Supabase project URL and public key, then upload the folder again.</p>' +
+      (!window.supabase ? '<p class="muted">(The Supabase library did not load. Check the internet connection.)</p>' : '') + '</div>';
+    return;
+  }
+
+  var sb = window.supabase.createClient(CFG.SUPABASE_URL, CFG.SUPABASE_ANON_KEY, {
+    auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: false }
+  });
+
+  // ---------- small helpers ----------
+  var LS = {
+    get: function (k, d) { try { var v = localStorage.getItem('fam.' + k); return v ? JSON.parse(v) : d; } catch (e) { return d; } },
+    set: function (k, v) { try { localStorage.setItem('fam.' + k, JSON.stringify(v)); } catch (e) { /* storage full or blocked */ } },
+    del: function (k) { try { localStorage.removeItem('fam.' + k); } catch (e) { /* ignore */ } }
+  };
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+  function uuid() {
+    if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
+    var b = crypto.getRandomValues(new Uint8Array(16));
+    b[6] = (b[6] & 15) | 64; b[8] = (b[8] & 63) | 128;
+    var h = Array.prototype.map.call(b, function (x) { return (x + 256).toString(16).slice(1); }).join('');
+    return h.slice(0, 8) + '-' + h.slice(8, 12) + '-' + h.slice(12, 16) + '-' + h.slice(16, 20) + '-' + h.slice(20);
+  }
+  function pad(n) { return n < 10 ? '0' + n : '' + n; }
+  function dateStr(d) { return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
+  function todayStr() { return dateStr(new Date()); }
+  function addDays(ymd, n) { var p = ymd.split('-'); var d = new Date(+p[0], +p[1] - 1, +p[2] + n); return dateStr(d); }
+  function localDateOf(iso) { return iso ? dateStr(new Date(iso)) : null; }
+  function fmtTime(t) {
+    if (!t) return '';
+    var p = t.split(':'); var h = +p[0]; var ap = h >= 12 ? 'PM' : 'AM';
+    return ((h % 12) || 12) + ':' + p[1] + ' ' + ap;
+  }
+  function fmtDay(ymd) {
+    var t = todayStr();
+    if (ymd === t) return 'Today';
+    if (ymd === addDays(t, 1)) return 'Tomorrow';
+    if (ymd === addDays(t, -1)) return 'Yesterday';
+    var p = ymd.split('-'); var d = new Date(+p[0], +p[1] - 1, +p[2]);
+    return d.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
+  }
+  function initial(name) { return esc((name || '?').trim().charAt(0).toUpperCase()); }
+  function isNetErr(err) {
+    return !navigator.onLine || (err && !err.code && /fetch|network|load failed|timed out/i.test(err.message || ''));
+  }
+
+  // ---------- state ----------
+  var S = {
+    session: null,
+    view: 'loading',           // loading | auth | onboard | main
+    authStep: LS.get('authStep', 'start'), // start | email | code | join
+    authEmail: LS.get('authEmail', ''),
+    busy: false,
+    tab: LS.get('tab', 'today'),
+    hh: null, me: null, members: [], tasks: [], items: [],
+    forWho: null,              // quick-add assignee (null = anyone)
+    showEarlier: false, showLater: false,
+    sheet: null,
+    outbox: LS.get('outbox', []),
+    online: navigator.onLine,
+    channel: null,
+    pushState: 'unknown'
+  };
+
+  function memberById(id) { for (var i = 0; i < S.members.length; i++) if (S.members[i].id === id) return S.members[i]; return null; }
+  function isAdult() { return S.me && S.me.role === 'adult'; }
+  function list(table) { return table === 'tasks' ? S.tasks : S.items; }
+
+  function saveCache() {
+    if (!S.session || !S.hh) return;
+    LS.set('cache', { uid: S.session.user.id, hh: S.hh, me: S.me, members: S.members, tasks: S.tasks, items: S.items });
+  }
+
+  var toastTimer = null;
+  function toast(msg) {
+    var el = document.getElementById('toast');
+    if (!el) { el = document.createElement('div'); el.id = 'toast'; el.className = 'toast'; document.body.appendChild(el); }
+    el.textContent = msg; el.classList.remove('hidden');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.classList.add('hidden'); }, 3200);
+  }
+
+  // ---------- offline-first writes (queue, apply locally, sync) ----------
+  function applyLocal(op) {
+    var arr = list(op.table);
+    var i, row = null;
+    for (i = 0; i < arr.length; i++) if (arr[i].id === op.id) { row = arr[i]; break; }
+    var nowIso = new Date().toISOString();
+    if (op.kind === 'insert' && !row) {
+      row = Object.assign({ created_at: nowIso, created_by: S.me && S.me.id }, op.row);
+      if (op.table === 'tasks' && row.status === 'done') { row.done_at = nowIso; row.done_by = S.me && S.me.id; }
+      arr.push(row);
+    } else if (op.kind === 'update' && row) {
+      if (op.table === 'tasks' && op.patch.status && op.patch.status !== row.status) {
+        row.done_at = op.patch.status === 'done' ? nowIso : null;
+        row.done_by = op.patch.status === 'done' ? S.me && S.me.id : null;
+      }
+      if (op.table === 'shopping_items' && 'checked' in op.patch && op.patch.checked !== row.checked) {
+        row.checked_at = op.patch.checked ? nowIso : null;
+        row.checked_by = op.patch.checked ? S.me && S.me.id : null;
+      }
+      Object.assign(row, op.patch);
+    } else if (op.kind === 'delete' && row) {
+      arr.splice(i, 1);
+    }
+  }
+
+  function queue(op) {
+    S.outbox.push(op);
+    LS.set('outbox', S.outbox);
+    applyLocal(op);
+    saveCache();
+    render();
+    flush();
+  }
+
+  var flushing = false;
+  function flush() {
+    if (flushing || !S.outbox.length || !S.session) return Promise.resolve();
+    flushing = true;
+    var hadError = false;
+    function next() {
+      if (!S.outbox.length) return Promise.resolve();
+      var op = S.outbox[0];
+      var q = sb.from(op.table);
+      var p = op.kind === 'insert' ? q.insert(op.row)
+        : op.kind === 'update' ? q.update(op.patch).eq('id', op.id)
+          : q.delete().eq('id', op.id);
+      return p.then(function (res) {
+        if (res.error) {
+          if (isNetErr(res.error)) throw res.error;               // still offline: keep the queue
+          if (!(op.kind === 'insert' && res.error.code === '23505')) { // 23505 = already saved earlier
+            hadError = true;
+            toast('Could not save a change: ' + res.error.message);
+          }
+        }
+        S.outbox.shift();
+        LS.set('outbox', S.outbox);
+        return next();
+      });
+    }
+    return next().catch(function () { /* offline: try again later */ }).then(function () {
+      flushing = false;
+      if (hadError) return loadData();
+      render();
+    });
+  }
+
+  // ---------- loading data ----------
+  function loadData() {
+    if (!S.session) return Promise.resolve();
+    var uid = S.session.user.id;
+    return sb.from('members').select('*').eq('user_id', uid).then(function (r) {
+      if (r.error) throw r.error;
+      if (!r.data.length) { S.view = 'onboard'; S.hh = null; render(); return; }
+      var pick = r.data[0];
+      var hhId = pick.household_id;
+      var since = new Date(Date.now() - 60 * 864e5).toISOString();
+      return Promise.all([
+        sb.from('households').select('*').eq('id', hhId).single(),
+        sb.from('members').select('*').eq('household_id', hhId).order('created_at'),
+        sb.from('tasks').select('*').eq('household_id', hhId).or('status.eq.open,done_at.gte.' + since).order('created_at'),
+        sb.from('shopping_items').select('*').eq('household_id', hhId).order('created_at')
+      ]).then(function (res) {
+        for (var i = 0; i < res.length; i++) if (res[i].error) throw res[i].error;
+        S.hh = res[0].data; S.members = res[1].data; S.tasks = res[2].data; S.items = res[3].data;
+        S.me = memberById(pick.id) || pick;
+        S.outbox.forEach(applyLocal);                         // keep unsynced changes visible
+        S.view = 'main';
+        saveCache();
+        subscribe();
+        render();
+      });
+    }).catch(function (err) {
+      var c = LS.get('cache', null);
+      if (c && c.uid === uid) {
+        S.hh = c.hh; S.me = c.me; S.members = c.members; S.tasks = c.tasks; S.items = c.items;
+        S.view = 'main';
+        render();
+        if (!isNetErr(err)) toast('Could not refresh: ' + err.message);
+      } else if (isNetErr(err)) {
+        S.view = 'main'; S.hh = null;
+        document.getElementById('app').innerHTML = '<div class="screen"><h1>You are offline</h1><p>Connect once to load your family\'s lists. After that they work offline too.</p></div>';
+      } else {
+        toast('Something went wrong: ' + err.message);
+      }
+    });
+  }
+
+  function subscribe() {
+    if (S.channel || !S.hh) return;
+    var f = 'household_id=eq.' + S.hh.id;
+    S.channel = sb.channel('hh-' + S.hh.id)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'tasks', filter: f }, function (p) { onChange('tasks', p); })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'shopping_items', filter: f }, function (p) { onChange('shopping_items', p); })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'members', filter: f }, function (p) { onChange('members', p); })
+      .subscribe();
+  }
+
+  function onChange(table, p) {
+    var arr = table === 'members' ? S.members : list(table);
+    var id = (p.new && p.new.id) || (p.old && p.old.id);
+    var i, idx = -1;
+    for (i = 0; i < arr.length; i++) if (arr[i].id === id) { idx = i; break; }
+    if (p.eventType === 'DELETE') {
+      if (idx >= 0) arr.splice(idx, 1);
+      if (table === 'members' && S.me && id === S.me.id) { toast('You were removed from this household.'); signOut(); return; }
+    } else if (idx >= 0) arr[idx] = p.new; else arr.push(p.new);
+    if (table === 'members' && S.me && id === S.me.id && p.new) S.me = p.new;
+    // re-apply any of my unsynced changes to this row, so they don't flicker back
+    S.outbox.forEach(function (op) { if (op.id === id && op.table === table) applyLocal(op); });
+    saveCache();
+    render();
+  }
+
+  // ---------- auth ----------
+  function signOut() {
+    if (S.channel) { sb.removeChannel(S.channel); S.channel = null; }
+    LS.del('cache'); LS.del('outbox'); S.outbox = [];
+    S.hh = null; S.me = null; S.members = []; S.tasks = []; S.items = [];
+    setAuthStep('start');
+    return sb.auth.signOut().catch(function () {}).then(function () { S.session = null; S.view = 'auth'; render(); });
+  }
+  function setAuthStep(step) { S.authStep = step; LS.set('authStep', step); }
+
+  // ---------- derived data for Today ----------
+  function todayModel() {
+    var t = todayStr();
+    var mine = [], grabs = [], earlier = [], later = [];
+    S.tasks.forEach(function (x) {
+      var doneToday = x.status === 'done' && localDateOf(x.done_at) === t;
+      if (x.status === 'open') {
+        if (x.due_on && x.due_on < t) earlier.push(x);
+        else if (x.due_on && x.due_on > t) later.push(x);
+        else if (x.assignee_id) mine.push(x);
+        else grabs.push(x);
+      } else if (doneToday && (!x.due_on || x.due_on <= t)) {
+        mine.push(x);
+      }
+    });
+    function byTime(a, b) {
+      if (a.status !== b.status) return a.status === 'open' ? -1 : 1;
+      return (a.due_time || '99').localeCompare(b.due_time || '99') || a.created_at.localeCompare(b.created_at);
+    }
+    mine.sort(byTime); grabs.sort(byTime);
+    earlier.sort(function (a, b) { return a.due_on.localeCompare(b.due_on); });
+    later.sort(function (a, b) { return a.due_on.localeCompare(b.due_on) || (a.due_time || '').localeCompare(b.due_time || ''); });
+    var done = mine.filter(function (x) { return x.status === 'done'; }).length;
+    return { mine: mine, grabs: grabs, earlier: earlier, later: later, done: done, total: mine.length };
+  }
+
+  function streak() {
+    var days = {};
+    S.tasks.forEach(function (x) { if (x.status === 'done' && x.done_at) days[localDateOf(x.done_at)] = true; });
+    var d = todayStr();
+    if (!days[d]) d = addDays(d, -1);
+    var n = 0;
+    while (days[d]) { n++; d = addDays(d, -1); }
+    return n;
+  }
+
+  // ---------- views ----------
+  function starSvg() {
+    return '<svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l3 6.5 7 .9-5.2 4.8 1.4 7L12 17.8 5.8 21.2l1.4-7L2 9.4l7-.9z" fill="#2B2140"/></svg>';
+  }
+  function ring(done, total) {
+    var r = 26, c = 2 * Math.PI * r, f = total ? done / total : 0;
+    return '<svg class="ring" width="64" height="64" viewBox="0 0 64 64" aria-label="' + done + ' of ' + total + ' done">' +
+      '<circle cx="32" cy="32" r="' + r + '" fill="none" stroke="rgba(255,255,255,.3)" stroke-width="8"/>' +
+      (f > 0 ? '<circle cx="32" cy="32" r="' + r + '" fill="none" stroke="#FFC93C" stroke-width="8" stroke-linecap="round" stroke-dasharray="' +
+        (c * f).toFixed(1) + ' ' + c.toFixed(1) + '" transform="rotate(-90 32 32)"/>' : '') +
+      '<text x="32" y="38" text-anchor="middle" font-size="17" font-weight="700" fill="#fff" font-family="Fredoka, sans-serif">' + done + '/' + total + '</text></svg>';
+  }
+  function avatar(m) {
+    if (!m) return '<div class="av anyone" aria-hidden="true">?</div>';
+    return '<div class="av" style="background:' + esc(m.avatar_color) + '" aria-hidden="true">' + initial(m.display_name) + '</div>';
+  }
+
+  function taskMeta(x) {
+    var bits = [];
+    if (x.status === 'done') {
+      var by = memberById(x.done_by);
+      bits.push(by && by.id !== x.assignee_id ? 'Done by ' + esc(by.display_name) : 'Done!');
+    } else {
+      var who = memberById(x.assignee_id);
+      if (who) bits.push(esc(who.display_name));
+      if (x.due_on && x.due_on !== todayStr()) bits.push(fmtDay(x.due_on));
+      if (x.due_time) bits.push(fmtTime(x.due_time) + (x.remind_at ? ' 🔔' : ''));
+    }
+    return bits.join(' · ');
+  }
+
+  function taskCard(x, calm) {
+    var done = x.status === 'done';
+    return '<div class="card' + (done ? ' done' : '') + (calm ? ' calm' : '') + '">' +
+      avatar(memberById(x.assignee_id)) +
+      '<div class="body" data-act="edit-task" data-id="' + x.id + '"><div class="t">' + esc(x.title) + '</div>' +
+      '<div class="m">' + (taskMeta(x) || '&nbsp;') + '</div></div>' +
+      '<button class="chk' + (done ? ' on' : '') + '" data-act="toggle-task" data-id="' + x.id + '" aria-label="' + (done ? 'Mark not done' : 'Mark done') + '">' + (done ? '&#10003;' : '') + '</button></div>';
+  }
+  function grabCard(x) {
+    return '<div class="card grab"><div class="body" data-act="edit-task" data-id="' + x.id + '"><div class="t">' + esc(x.title) + '</div>' +
+      '<div class="m">Up for grabs' + (x.due_time ? ' · ' + fmtTime(x.due_time) : '') + '</div></div>' +
+      '<button class="btn" data-act="grab" data-id="' + x.id + '">Grab it</button></div>';
+  }
+
+  function greeting() {
+    var h = new Date().getHours();
+    var part = h < 12 ? 'Morning' : h < 18 ? 'Afternoon' : 'Evening';
+    return part + ', ' + esc(S.me ? S.me.display_name : 'team') + '!';
+  }
+
+  function viewToday() {
+    var m = todayModel();
+    var n = streak();
+    var head, sub;
+    if (!m.total) { head = 'A clear day'; sub = m.grabs.length ? 'Grab something below, or add a task.' : 'Nothing due. Add a task below.'; }
+    else if (m.done === m.total) { head = 'Perfect day!'; sub = 'Everything done. Brilliant teamwork.'; }
+    else if (m.total - m.done === 1) { head = 'Nearly a perfect day!'; sub = '1 to go. You can do it.'; }
+    else if (m.done === 0) { head = "Let's get going"; sub = m.total + ' things today.'; }
+    else { head = 'Nice, keep going'; sub = (m.total - m.done) + ' to go.'; }
+
+    var h = '<div class="head"><h1>' + greeting() + '</h1>' +
+      (n ? '<span class="pill">' + starSvg() + n + ' day streak</span>' : '') + '</div>';
+    h += '<div class="card progress">' + ring(m.done, m.total) + '<div><div class="head2">' + head + '</div><div class="sub2">' + sub + '</div></div></div>';
+
+    h += '<h2>Due today</h2><div class="stack">' +
+      (m.mine.length ? m.mine.map(function (x) { return taskCard(x); }).join('') : '<div class="empty">Nothing assigned for today.</div>') + '</div>';
+    if (m.grabs.length) h += '<h2>Up for grabs</h2><div class="stack">' + m.grabs.map(grabCard).join('') + '</div>';
+    if (m.earlier.length) {
+      h += '<button class="link" data-act="toggle-earlier">Earlier (' + m.earlier.length + ') ' + (S.showEarlier ? '▴' : '▾') + '</button>';
+      if (S.showEarlier) h += '<div class="stack">' + m.earlier.map(function (x) { return taskCard(x, true); }).join('') + '</div>';
+    }
+    if (m.later.length) {
+      h += '<button class="link" data-act="toggle-later">Coming up (' + m.later.length + ') ' + (S.showLater ? '▴' : '▾') + '</button>';
+      if (S.showLater) h += '<div class="stack">' + m.later.map(function (x) { return taskCard(x, true); }).join('') + '</div>';
+    }
+    return h;
+  }
+
+  function dockToday() {
+    var who = '<button class="pill white' + (!S.forWho ? ' sel' : '') + '" data-act="for" data-id="">Anyone</button>' +
+      S.members.map(function (mm) {
+        return '<button class="pill white' + (S.forWho === mm.id ? ' sel' : '') + '" data-act="for" data-id="' + mm.id + '">' + esc(mm.display_name) + '</button>';
+      }).join('');
+    var common = (S.hh.common_tasks || []).map(function (c) {
+      return '<button class="pill" data-act="quick" data-title="' + esc(c) + '">+ ' + esc(c) + '</button>';
+    }).join('');
+    return '<div class="pills" aria-label="Who is it for">' + who + '</div>' +
+      '<div class="pills" aria-label="Common tasks">' + common + '</div>' +
+      '<form class="bar" data-form="add-task" autocomplete="off"><input id="add-task" name="title" maxlength="120" placeholder="Add a task" aria-label="Add a task" enterkeyhint="done">' +
+      '<button type="button" class="btn white" data-act="mic" aria-label="Dictate">Mic</button><button class="btn">Add</button></form>';
+  }
+
+  function viewShopping() {
+    var open = S.items.filter(function (i) { return !i.checked; });
+    var got = S.items.filter(function (i) { return i.checked; });
+    var total = S.items.length;
+    function itemCard(i) {
+      var by = memberById(i.checked_by);
+      return '<div class="card' + (i.checked ? ' done' : '') + '"><div class="body" data-act="edit-item" data-id="' + i.id + '"><div class="t">' + esc(i.name) + '</div>' +
+        '<div class="m">' + [i.quantity_text ? esc(i.quantity_text) : '', i.checked && by ? 'Got it: ' + esc(by.display_name) : ''].filter(Boolean).join(' · ') + '&nbsp;</div></div>' +
+        '<button class="chk' + (i.checked ? ' on' : '') + '" data-act="toggle-item" data-id="' + i.id + '" aria-label="' + (i.checked ? 'Put back on list' : 'In the trolley') + '">' + (i.checked ? '&#10003;' : '') + '</button></div>';
+    }
+    var h = '<div class="head"><h1>Shopping</h1></div>';
+    if (total) {
+      h += '<div><div class="m" style="font-size:15px;margin-bottom:6px"><b>' + got.length + ' of ' + total + '</b> in the trolley</div>' +
+        '<div class="bar-track"><div class="bar-fill" style="width:' + Math.round(100 * got.length / total) + '%"></div></div></div>';
+    }
+    h += '<div class="stack">' + (open.length ? open.map(itemCard).join('') : '<div class="empty">' + (total ? 'All in the trolley!' : 'The list is empty. Add something below.') + '</div>') + '</div>';
+    if (got.length) {
+      h += '<h2>In the trolley</h2><div class="stack">' + got.map(itemCard).join('') + '</div>' +
+        '<button class="btn white" data-act="clear-trolley">Clear trolley (' + got.length + ')</button>';
+    }
+    return h;
+  }
+  function dockShopping() {
+    return '<form class="bar" data-form="add-item" autocomplete="off"><input id="add-item" name="name" maxlength="80" placeholder="Add item, e.g. Milk x2" aria-label="Add item" enterkeyhint="done">' +
+      '<button type="button" class="btn white" data-act="mic" aria-label="Dictate">Mic</button><button class="btn">Add</button></form>';
+  }
+
+  function viewFamily() {
+    var adult = isAdult();
+    var h = '<div class="head"><h1>' + esc(S.hh.name) + '</h1>' + (adult ? '<button class="btn white" data-act="edit-household">Rename</button>' : '') + '</div>';
+    h += '<h2>People</h2><div class="stack">' + S.members.map(function (m) {
+      var you = S.me && m.id === S.me.id;
+      var canEdit = adult || you;
+      return '<div class="card">' + avatar(m) + '<div class="body"' + (canEdit ? ' data-act="edit-member" data-id="' + m.id + '"' : '') + '>' +
+        '<div class="t">' + esc(m.display_name) + (you ? ' (you)' : '') + '</div>' +
+        '<div class="m">' + (m.role === 'adult' ? 'Parent' : 'Kid') + ' · ' + (m.user_id ? 'On their phone' : 'Not joined yet') + '</div></div>' +
+        (adult && !you ? '<button class="btn white" data-act="invite" data-id="' + m.id + '">' + (m.user_id ? 'New code' : 'Join code') + '</button>' : '') + '</div>';
+    }).join('') + '</div>';
+    if (adult) h += '<button class="btn" data-act="add-member">+ Add a person</button>';
+
+    h += '<h2>Morning summary</h2><div class="card block">';
+    if (adult) {
+      h += '<form data-form="summary" class="stack"><label class="check-row"><input type="checkbox" name="enabled"' + (S.hh.morning_summary_enabled ? ' checked' : '') + '> Send everyone a morning summary</label>' +
+        '<label class="field">Time<input type="time" name="time" value="' + esc((S.hh.morning_summary_time || '07:00').slice(0, 5)) + '"></label>' +
+        '<button class="btn">Save</button></form>';
+    } else {
+      h += '<div>' + (S.hh.morning_summary_enabled ? 'Every day at ' + fmtTime(S.hh.morning_summary_time) : 'Off') + '</div>';
+    }
+    h += '</div>';
+
+    if (adult) {
+      h += '<h2>Quick-add buttons</h2><div class="card block"><form data-form="common" class="stack">' +
+        '<label class="field">Separate with commas<input name="common" maxlength="200" value="' + esc((S.hh.common_tasks || []).join(', ')) + '"></label>' +
+        '<button class="btn">Save</button></form></div>';
+    }
+
+    h += '<h2>This phone</h2><div class="card block stack">' + notifBlock() +
+      '<button class="btn white" data-act="sign-out">Sign out</button></div>' +
+      '<p class="muted small center">' + esc(APP_NAME) + ' · ' + VERSION + '</p>';
+    return h;
+  }
+
+  function isIOS() { return /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1); }
+  function isStandalone() { return window.navigator.standalone === true || window.matchMedia('(display-mode: standalone)').matches; }
+
+  function notifBlock() {
+    var perm = window.Notification ? Notification.permission : 'unsupported';
+    if (isIOS() && !isStandalone()) {
+      return '<div><b>Notifications</b></div><div class="muted">On iPhone, add this app to the Home Screen first: tap Share, then <b>Add to Home Screen</b>, and open it from the new icon.</div>';
+    }
+    if (!('serviceWorker' in navigator) || !('PushManager' in window) || perm === 'unsupported') {
+      return '<div><b>Notifications</b></div><div class="muted">This browser cannot receive notifications. Use Chrome on Android or the Home Screen app on iPhone.</div>';
+    }
+    if (perm === 'denied') return '<div><b>Notifications are blocked</b></div><div class="muted">Allow them in the phone\'s Settings for this app, then come back.</div>';
+    if (S.pushState === 'on') return '<div><b>Notifications are on</b></div><div class="muted">You\'ll get the morning summary and reminders you set. Nothing else.</div>' +
+      '<button class="btn white" data-act="push-test">Show a test</button>';
+    return '<div><b>Notifications</b></div><div class="muted">Morning summary and reminders at the times you set. Nothing else.</div>' +
+      '<button class="btn" data-act="push-on">Turn on notifications</button>';
+  }
+
+  function viewAuth() {
+    var h = '<img class="logo" src="icon-192.png" alt=""><h1 class="center">' + esc(APP_NAME) + '</h1>' +
+      '<p class="center muted" style="margin-top:-6px">Everyone\'s tasks and the shopping list, in one calm place.</p>';
+    if (S.authStep === 'email') {
+      h += '<form class="stack" data-form="email"><label class="field">Your email<input type="email" name="email" autocomplete="email" required value="' + esc(S.authEmail) + '"></label>' +
+        '<button class="btn wide"' + (S.busy ? ' disabled' : '') + '>Email me a code</button></form><button class="link" data-act="auth-step" data-step="start">Back</button>';
+    } else if (S.authStep === 'code') {
+      h += '<form class="stack" data-form="otp"><p style="margin:0">We sent a code to <b>' + esc(S.authEmail) + '</b>. Type it here. (Check spam if it hasn\'t arrived.)</p>' +
+        '<label class="field">Code<input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]{6,12}" required></label>' +
+        '<button class="btn wide"' + (S.busy ? ' disabled' : '') + '>Sign in</button></form>' +
+        '<button class="link" data-act="auth-step" data-step="email">Use a different email or resend</button>';
+    } else if (S.authStep === 'join') {
+      h += joinForm('Kids and phones without email: type the code a parent gave you.') +
+        '<button class="link" data-act="auth-step" data-step="start">Back</button>';
+    } else {
+      h += '<button class="btn wide" data-act="auth-step" data-step="email">Sign in with email</button>' +
+        '<button class="btn wide white" data-act="auth-step" data-step="join">I have a join code</button>' +
+        '<p class="muted small center">Parents sign in with email. Kids use a join code from a parent.</p>';
+    }
+    return h;
+  }
+  function joinForm(intro) {
+    return '<form class="stack" data-form="join"><p style="margin:0">' + intro + '</p>' +
+      '<label class="field">Join code<input name="code" autocapitalize="characters" autocomplete="off" maxlength="12" required style="text-transform:uppercase;letter-spacing:.1em"></label>' +
+      '<button class="btn wide"' + (S.busy ? ' disabled' : '') + '>Join</button></form>';
+  }
+
+  function viewOnboard() {
+    var anon = S.session && S.session.user && S.session.user.is_anonymous;
+    var h = '<h1>Welcome!</h1>';
+    if (!anon) {
+      h += '<div class="card block stack"><b>Start your household</b><form class="stack" data-form="create">' +
+        '<label class="field">Household name<input name="hh" maxlength="60" required placeholder="e.g. The Rahman family"></label>' +
+        '<label class="field">Your name (as the family sees it)<input name="me" maxlength="30" required placeholder="e.g. Mum"></label>' +
+        '<button class="btn"' + (S.busy ? ' disabled' : '') + '>Create</button></form></div>' +
+        '<h2>Or join one</h2>';
+    }
+    h += '<div class="card block">' + joinForm(anon ? 'Type the code a parent gave you.' : 'Your partner can make you a join code in the Family tab.') + '</div>' +
+      '<button class="link" data-act="sign-out">Sign out</button>';
+    return h;
+  }
+
+  // ---------- sheets ----------
+  function sheetHtml() {
+    var s = S.sheet;
+    if (!s) return '';
+    var inner = '';
+    if (s.type === 'task') {
+      var x = S.tasks.filter(function (t) { return t.id === s.id; })[0];
+      if (!x) { S.sheet = null; return ''; }
+      var canDelete = isAdult() || (S.me && x.created_by === S.me.id);
+      var due = x.due_on || '';
+      inner = '<h3>Edit task</h3><form class="stack" data-form="task" data-id="' + x.id + '">' +
+        '<label class="field">What<input name="title" maxlength="120" required value="' + esc(x.title) + '"></label>' +
+        '<label class="field">Who<select name="assignee"><option value="">Anyone (up for grabs)</option>' +
+        S.members.map(function (m) { return '<option value="' + m.id + '"' + (m.id === x.assignee_id ? ' selected' : '') + '>' + esc(m.display_name) + '</option>'; }).join('') + '</select></label>' +
+        '<label class="field">Day<input type="date" id="due-date" name="due_on" value="' + esc(due) + '"></label>' +
+        '<div class="pills"><button type="button" class="pill white" data-act="set-day" data-v="' + todayStr() + '">Today</button>' +
+        '<button type="button" class="pill white" data-act="set-day" data-v="' + addDays(todayStr(), 1) + '">Tomorrow</button>' +
+        '<button type="button" class="pill white" data-act="set-day" data-v="">Any day</button></div>' +
+        '<label class="field">Time (optional)<input type="time" name="due_time" value="' + esc((x.due_time || '').slice(0, 5)) + '"></label>' +
+        '<label class="check-row"><input type="checkbox" name="remind"' + (x.remind_at || !x.due_time ? ' checked' : '') + '> Send a reminder at that time</label>' +
+        '<label class="field">Notes<textarea name="notes" rows="2" maxlength="1000">' + esc(x.notes || '') + '</textarea></label>' +
+        '<button class="btn">Save</button></form>' +
+        '<div class="row"><button class="btn white" data-act="toggle-task" data-id="' + x.id + '" data-close="1">' + (x.status === 'done' ? 'Not done yet' : 'Mark done') + '</button>' +
+        (canDelete ? '<button class="btn danger" data-act="delete-task" data-id="' + x.id + '">Delete</button>' : '') + '</div>';
+    } else if (s.type === 'item') {
+      var it = S.items.filter(function (i) { return i.id === s.id; })[0];
+      if (!it) { S.sheet = null; return ''; }
+      inner = '<h3>Edit item</h3><form class="stack" data-form="item" data-id="' + it.id + '">' +
+        '<label class="field">Item<input name="name" maxlength="80" required value="' + esc(it.name) + '"></label>' +
+        '<label class="field">How many (optional)<input name="qty" maxlength="30" value="' + esc(it.quantity_text || '') + '" placeholder="e.g. 2 packs"></label>' +
+        '<button class="btn">Save</button></form><button class="btn danger" data-act="delete-item" data-id="' + it.id + '">Remove from list</button>';
+    } else if (s.type === 'member' || s.type === 'new-member') {
+      var m = s.type === 'member' ? memberById(s.id) : { display_name: '', role: 'child', avatar_color: COLORS[S.members.length % COLORS.length] };
+      if (!m) { S.sheet = null; return ''; }
+      var color = s.color || m.avatar_color;
+      var you = S.me && m.id === S.me.id;
+      inner = '<h3>' + (s.type === 'member' ? esc(m.display_name) : 'Add a person') + '</h3><form class="stack" data-form="member" data-id="' + (m.id || '') + '">' +
+        '<label class="field">Name<input name="name" maxlength="30" required value="' + esc(m.display_name) + '"></label>' +
+        (s.type === 'new-member' ? '<label class="field">They are<select name="role"><option value="child">A kid</option><option value="adult">A parent / adult</option></select></label>' : '') +
+        '<div class="field">Colour<div class="swatches">' + COLORS.map(function (c) {
+          return '<button type="button" class="swatch' + (c === color ? ' sel' : '') + '" style="background:' + c + '" data-act="pick-color" data-v="' + c + '" aria-label="Colour"></button>';
+        }).join('') + '</div></div>' +
+        '<button class="btn">' + (s.type === 'member' ? 'Save' : 'Add') + '</button></form>' +
+        (s.type === 'member' && isAdult() && !you ? '<button class="btn danger" data-act="remove-member" data-id="' + m.id + '">Remove from household</button>' : '');
+      if (s.type === 'new-member') inner += '<p class="muted small">After adding, tap <b>Join code</b> next to their name to connect their phone. Kids only need a name; no email.</p>';
+    } else if (s.type === 'code') {
+      var who = memberById(s.id);
+      inner = '<h3>Join code for ' + esc(who ? who.display_name : '') + '</h3><div class="code">' + esc(s.code.slice(0, 4) + ' ' + s.code.slice(4)) + '</div>' +
+        '<p>On ' + esc(who ? who.display_name : 'their') + '\'s phone, open the app and tap ' +
+        (who && who.role === 'adult' ? '<b>Sign in with email</b>, then enter this code.' : '<b>I have a join code</b>.') +
+        ' It works once, for 7 days.' + (who && who.user_id ? ' Using it moves them to the new phone.' : '') + '</p>';
+    } else if (s.type === 'household') {
+      inner = '<h3>Household name</h3><form class="stack" data-form="household"><label class="field">Name<input name="name" maxlength="60" required value="' + esc(S.hh.name) + '"></label><button class="btn">Save</button></form>';
+    }
+    return '<div class="scrim" data-act="close-sheet"><div class="sheet" role="dialog" aria-modal="true">' + inner +
+      '<button class="link" data-act="close-sheet">Close</button></div></div>';
+  }
+
+  // ---------- render ----------
+  function render() {
+    var root = document.getElementById('app');
+    // keep what people are typing across re-renders (live updates arrive any time)
+    function keyOf(el) {
+      var f = el.closest('form');
+      return (f ? f.getAttribute('data-form') + '/' + (f.getAttribute('data-id') || '') : '') + ':' + (el.id || el.name);
+    }
+    var keep = {}, focusKey = null, selStart = null;
+    Array.prototype.forEach.call(root.querySelectorAll('input,textarea,select'), function (el) {
+      if (!el.id && !el.name) return;
+      keep[keyOf(el)] = el.type === 'checkbox' ? el.checked : el.value;
+    });
+    var ae = document.activeElement;
+    if (ae && root.contains(ae) && (ae.id || ae.name)) {
+      focusKey = keyOf(ae);
+      try { selStart = ae.selectionStart; } catch (e) { selStart = null; }
+    }
+    var sheetOpen = !!root.querySelector('.sheet');
+
+    var html;
+    if (S.view === 'auth') html = '<div class="screen">' + viewAuth() + '</div>';
+    else if (S.view === 'onboard') html = '<div class="screen">' + viewOnboard() + '</div>';
+    else if (S.view === 'main' && S.hh) {
+      var body = S.tab === 'shopping' ? viewShopping() : S.tab === 'family' ? viewFamily() : viewToday();
+      var dock = S.tab === 'shopping' ? dockShopping() : S.tab === 'family' ? '' : dockToday();
+      var pending = S.outbox.length;
+      var banner = !S.online ? '<div class="banner">Offline. You can still tick things off; changes will sync when you\'re back online.</div>'
+        : pending ? '<div class="banner">Syncing ' + pending + ' change' + (pending > 1 ? 's' : '') + '…</div>' : '';
+      html = '<div class="screen with-nav"' + (S.tab === 'family' ? ' style="padding-bottom:calc(90px + env(safe-area-inset-bottom))"' : '') + '>' + banner + body + '</div>' +
+        '<div class="dock">' + (dock ? '<div class="dock-inner">' + dock + '</div>' : '') +
+        '<nav class="nav"><div class="nav-inner">' +
+        ['today', 'shopping', 'family'].map(function (t) {
+          var label = t === 'today' ? 'Today' : t === 'shopping' ? 'Shopping' + (S.items.filter(function (i) { return !i.checked; }).length ? ' (' + S.items.filter(function (i) { return !i.checked; }).length + ')' : '') : 'Family';
+          return '<button class="' + (S.tab === t ? 'active' : '') + '" data-act="tab" data-tab="' + t + '">' + label + '</button>';
+        }).join('') + '</div></nav></div>' + sheetHtml();
+    } else {
+      html = '<div class="screen"><p class="muted center">Loading…</p></div>';
+    }
+    root.innerHTML = html;
+
+    var stillSheet = !!root.querySelector('.sheet');
+    Array.prototype.forEach.call(root.querySelectorAll('input,textarea,select'), function (el) {
+      if (!el.id && !el.name) return;
+      var k = keyOf(el);
+      if (!(k in keep)) return;
+      if (sheetOpen !== stillSheet && el.closest('.sheet')) return; // a freshly opened sheet starts clean
+      if (el.type === 'checkbox') el.checked = keep[k]; else el.value = keep[k];
+      if (k === focusKey) {
+        el.focus();
+        try { if (selStart != null) el.setSelectionRange(selStart, selStart); } catch (e) { /* not a text field */ }
+      }
+    });
+  }
+
+  // ---------- actions ----------
+  function addTask(title, opts) {
+    title = (title || '').trim();
+    if (!title) return;
+    var row = Object.assign({
+      id: uuid(), household_id: S.hh.id, title: title, assignee_id: S.forWho || null,
+      due_on: todayStr(), status: 'open'
+    }, opts || {});
+    queue({ table: 'tasks', kind: 'insert', id: row.id, row: row });
+  }
+
+  function enablePush() {
+    var key = CFG.VAPID_PUBLIC_KEY || '';
+    if (/CHANGE-ME/.test(key) || key.length < 80) { toast('Notifications are not set up yet (VAPID key missing in config.js).'); return; }
+    navigator.serviceWorker.ready.then(function (reg) {
+      return Notification.requestPermission().then(function (perm) {
+        if (perm !== 'granted') throw new Error('Notifications were not allowed.');
+        return reg.pushManager.getSubscription().then(function (s) {
+          if (s) return s;
+          var pad2 = '='.repeat((4 - key.length % 4) % 4);
+          var raw = atob((key + pad2).replace(/-/g, '+').replace(/_/g, '/'));
+          var arr = new Uint8Array(raw.length);
+          for (var i = 0; i < raw.length; i++) arr[i] = raw.charCodeAt(i);
+          return reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: arr });
+        });
+      });
+    }).then(function (sub) {
+      var j = sub.toJSON();
+      return sb.rpc('save_push_subscription', {
+        p_household: S.hh.id, p_endpoint: j.endpoint, p_p256dh: j.keys.p256dh, p_auth: j.keys.auth, p_user_agent: navigator.userAgent
+      }).then(function (r) { if (r.error) throw r.error; });
+    }).then(function () {
+      S.pushState = 'on'; LS.set('push', 'on'); render(); toast('Notifications are on.');
+    }).catch(function (e) { toast(e.message || 'Could not turn on notifications.'); render(); });
+  }
+
+  function checkPush() {
+    if (!('serviceWorker' in navigator) || !('PushManager' in window)) return;
+    navigator.serviceWorker.ready.then(function (reg) { return reg.pushManager.getSubscription(); }).then(function (s) {
+      var st = s && window.Notification && Notification.permission === 'granted' ? 'on' : 'off';
+      if (st !== S.pushState) { S.pushState = st; render(); }
+    }).catch(function () { /* ignore */ });
+  }
+
+  function busy(on) { S.busy = on; render(); }
+
+  var actions = {
+    'tab': function (el) { S.tab = el.getAttribute('data-tab'); LS.set('tab', S.tab); S.sheet = null; render(); window.scrollTo(0, 0); if (S.tab === 'family') checkPush(); },
+    'toggle-task': function (el) {
+      var id = el.getAttribute('data-id');
+      var x = S.tasks.filter(function (t) { return t.id === id; })[0];
+      if (!x) return;
+      if (el.getAttribute('data-close')) S.sheet = null;
+      queue({ table: 'tasks', kind: 'update', id: id, patch: { status: x.status === 'done' ? 'open' : 'done' } });
+    },
+    'grab': function (el) {
+      queue({ table: 'tasks', kind: 'update', id: el.getAttribute('data-id'), patch: { assignee_id: S.me.id } });
+      toast('It\'s yours!');
+    },
+    'edit-task': function (el) { S.sheet = { type: 'task', id: el.getAttribute('data-id') }; render(); },
+    'delete-task': function (el) { S.sheet = null; queue({ table: 'tasks', kind: 'delete', id: el.getAttribute('data-id') }); toast('Deleted.'); },
+    'set-day': function (el) { var d = document.getElementById('due-date'); if (d) d.value = el.getAttribute('data-v'); },
+    'toggle-earlier': function () { S.showEarlier = !S.showEarlier; render(); },
+    'toggle-later': function () { S.showLater = !S.showLater; render(); },
+    'for': function (el) { S.forWho = el.getAttribute('data-id') || null; render(); },
+    'quick': function (el) { addTask(el.getAttribute('data-title')); toast('Added "' + el.getAttribute('data-title') + '"'); },
+    'mic': function () {
+      var i = document.getElementById('add-task') || document.getElementById('add-item');
+      if (i) i.focus();
+      toast('Tap the microphone on your keyboard to speak.');
+    },
+    'toggle-item': function (el) {
+      var id = el.getAttribute('data-id');
+      var it = S.items.filter(function (i) { return i.id === id; })[0];
+      if (it) queue({ table: 'shopping_items', kind: 'update', id: id, patch: { checked: !it.checked } });
+    },
+    'edit-item': function (el) { S.sheet = { type: 'item', id: el.getAttribute('data-id') }; render(); },
+    'delete-item': function (el) { S.sheet = null; queue({ table: 'shopping_items', kind: 'delete', id: el.getAttribute('data-id') }); },
+    'clear-trolley': function () {
+      S.items.filter(function (i) { return i.checked; }).forEach(function (i) {
+        S.outbox.push({ table: 'shopping_items', kind: 'delete', id: i.id });
+      });
+      LS.set('outbox', S.outbox);
+      S.items = S.items.filter(function (i) { return !i.checked; });
+      saveCache(); render(); flush();
+    },
+    'edit-member': function (el) { S.sheet = { type: 'member', id: el.getAttribute('data-id') }; render(); },
+    'add-member': function () { S.sheet = { type: 'new-member' }; render(); },
+    'pick-color': function (el) {
+      S.sheet.color = el.getAttribute('data-v');
+      Array.prototype.forEach.call(document.querySelectorAll('.swatch'), function (s) { s.classList.toggle('sel', s === el); });
+    },
+    'invite': function (el) {
+      var id = el.getAttribute('data-id');
+      if (!S.online) { toast('You need to be online for that.'); return; }
+      sb.rpc('create_invite', { p_member_id: id }).then(function (r) {
+        if (r.error) { toast(r.error.message); return; }
+        S.sheet = { type: 'code', id: id, code: r.data }; render();
+      });
+    },
+    'remove-member': function (el) {
+      var m = memberById(el.getAttribute('data-id'));
+      if (!m) return;
+      if (S.sheet.confirm !== m.id) { S.sheet.confirm = m.id; el.textContent = 'Tap again to remove ' + m.display_name; return; }
+      sb.from('members').delete().eq('id', m.id).then(function (r) {
+        if (r.error) { toast(r.error.message); return; }
+        S.members = S.members.filter(function (x) { return x.id !== m.id; });
+        S.sheet = null; render(); toast(m.display_name + ' removed.');
+      });
+    },
+    'edit-household': function () { S.sheet = { type: 'household' }; render(); },
+    'close-sheet': function (el, ev) { if (el.classList.contains('scrim') && ev.target !== el) return; S.sheet = null; render(); },
+    'push-on': enablePush,
+    'push-test': function () {
+      navigator.serviceWorker.ready.then(function (reg) {
+        return reg.showNotification(APP_NAME, { body: 'Test: notifications work on this phone.', icon: 'icon-192.png' });
+      }).catch(function (e) { toast(e.message); });
+    },
+    'sign-out': function () { signOut(); },
+    'auth-step': function (el) { setAuthStep(el.getAttribute('data-step')); render(); }
+  };
+
+  function dbErr(r) { if (r.error) throw r.error; return r; }
+
+  var forms = {
+    'add-task': function (f) {
+      var v = f.elements.title.value; f.elements.title.value = '';   // clear before re-render
+      addTask(v);
+      var n = document.getElementById('add-task'); if (n) n.focus();
+    },
+    'add-item': function (f) {
+      var i = f.elements.name; var v = i.value.trim(); if (!v) return;
+      i.value = '';                                                  // clear before re-render
+      var qty = null, m = /^(.*?)\s*[x×]\s*(\d+)$/i.exec(v);
+      if (m && m[1]) { v = m[1]; qty = 'x' + m[2]; }
+      var row = { id: uuid(), household_id: S.hh.id, name: v, quantity_text: qty, checked: false };
+      queue({ table: 'shopping_items', kind: 'insert', id: row.id, row: row });
+      var n = document.getElementById('add-item'); if (n) n.focus();
+    },
+    'task': function (f) {
+      var id = f.getAttribute('data-id');
+      var e = f.elements;
+      var dueOn = e.due_on.value || null;
+      var time = e.due_time.value || null;
+      var remindAt = null;
+      if (time && e.remind.checked) remindAt = new Date((dueOn || todayStr()) + 'T' + time).toISOString();
+      S.sheet = null;
+      queue({ table: 'tasks', kind: 'update', id: id, patch: {
+        title: e.title.value.trim(), assignee_id: e.assignee.value || null, due_on: dueOn,
+        due_time: time, remind_at: remindAt, notes: e.notes.value.trim() || null
+      } });
+    },
+    'item': function (f) {
+      S.sheet = null;
+      queue({ table: 'shopping_items', kind: 'update', id: f.getAttribute('data-id'), patch: {
+        name: f.elements.name.value.trim(), quantity_text: f.elements.qty.value.trim() || null } });
+    },
+    'member': function (f) {
+      var id = f.getAttribute('data-id');
+      var name = f.elements.name.value.trim();
+      var color = S.sheet.color || (memberById(id) || {}).avatar_color || COLORS[0];
+      var p = id
+        ? sb.from('members').update({ display_name: name, avatar_color: color }).eq('id', id).select().single()
+        : sb.from('members').insert({ household_id: S.hh.id, display_name: name, role: f.elements.role.value, avatar_color: color }).select().single();
+      p.then(dbErr).then(function (r) {
+        var row = r.data, found = false;
+        S.members = S.members.map(function (m) { if (m.id === row.id) { found = true; return row; } return m; });
+        if (!found) S.members.push(row);
+        if (S.me && row.id === S.me.id) S.me = row;
+        S.sheet = null; saveCache(); render();
+        toast(id ? 'Saved.' : name + ' added. Tap "Join code" to connect their phone.');
+      }).catch(function (e) { toast(isNetErr(e) ? 'You need to be online for that.' : e.message); });
+    },
+    'household': function (f) { updateHousehold({ name: f.elements.name.value.trim() }); },
+    'summary': function (f) { updateHousehold({ morning_summary_enabled: f.elements.enabled.checked, morning_summary_time: f.elements.time.value || '07:00' }); },
+    'common': function (f) {
+      var list2 = f.elements.common.value.split(',').map(function (s) { return s.trim(); }).filter(Boolean).slice(0, 8);
+      updateHousehold({ common_tasks: list2 });
+    },
+    'email': function (f) {
+      S.authEmail = f.elements.email.value.trim(); LS.set('authEmail', S.authEmail);
+      busy(true);
+      sb.auth.signInWithOtp({ email: S.authEmail, options: { shouldCreateUser: true } }).then(function (r) {
+        S.busy = false;
+        if (r.error) { toast(r.error.message); render(); return; }
+        setAuthStep('code'); render();
+      });
+    },
+    'otp': function (f) {
+      busy(true);
+      sb.auth.verifyOtp({ email: S.authEmail, token: f.elements.code.value.replace(/\s/g, ''), type: 'email' }).then(function (r) {
+        S.busy = false;
+        if (r.error) { toast(r.error.message); render(); return; }
+        setAuthStep('start');
+        // onAuthStateChange loads the household
+      });
+    },
+    'join': function (f) {
+      var code = f.elements.code.value;
+      busy(true);
+      var ensure = S.session ? Promise.resolve() : sb.auth.signInAnonymously().then(function (r) {
+        if (r.error) throw new Error(r.error.message + ' (A parent may need to switch on anonymous sign-ins in Supabase.)');
+        S.session = r.data.session;
+      });
+      ensure.then(function () { return sb.rpc('redeem_invite', { p_code: code }); }).then(dbErr).then(function () {
+        S.busy = false; setAuthStep('start'); return loadData();
+      }).catch(function (e) {
+        S.busy = false;
+        if (S.session && S.view === 'auth') S.view = 'onboard';
+        toast(e.message); render();
+      });
+    },
+    'create': function (f) {
+      busy(true);
+      sb.rpc('create_household', { p_name: f.elements.hh.value, p_display_name: f.elements.me.value, p_color: COLORS[1] })
+        .then(dbErr).then(function () { S.busy = false; return loadData(); })
+        .catch(function (e) { S.busy = false; toast(e.message); render(); });
+    }
+  };
+
+  function updateHousehold(patch) {
+    sb.from('households').update(patch).eq('id', S.hh.id).select().single().then(dbErr).then(function (r) {
+      S.hh = r.data; S.sheet = null; saveCache(); render(); toast('Saved.');
+    }).catch(function (e) { toast(isNetErr(e) ? 'You need to be online for that.' : e.message); });
+  }
+
+  document.addEventListener('click', function (ev) {
+    var el = ev.target.closest('[data-act]');
+    if (!el) return;
+    var fn = actions[el.getAttribute('data-act')];
+    if (fn) { if (el.tagName === 'BUTTON') ev.preventDefault(); fn(el, ev); }
+  });
+  document.addEventListener('submit', function (ev) {
+    var f = ev.target.closest('form[data-form]');
+    if (!f) return;
+    ev.preventDefault();
+    var fn = forms[f.getAttribute('data-form')];
+    if (fn) fn(f);
+  });
+
+  // ---------- connectivity ----------
+  function refresh() { if (S.session && S.view === 'main') flush().then(loadData); }
+  window.addEventListener('online', function () { S.online = true; render(); refresh(); });
+  window.addEventListener('offline', function () { S.online = false; render(); });
+  document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'visible') refresh(); });
+  setInterval(function () { if (S.view === 'main' && S.tab === 'today' && !S.sheet) render(); }, 60000); // new day, greeting
+
+  // ---------- start ----------
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('sw.js').catch(function () { /* offline cache unavailable */ });
+  }
+  S.pushState = LS.get('push', 'unknown');
+
+  var started = false;
+  sb.auth.onAuthStateChange(function (event, session) {
+    var hadUser = S.session && S.session.user && S.session.user.id;
+    S.session = session;
+    if (!session) { if (S.view !== 'auth') { S.view = 'auth'; render(); } return; }
+    if (!started || (event === 'SIGNED_IN' && hadUser !== session.user.id)) {
+      started = true;
+      setTimeout(function () { loadData().then(flush); }, 0); // outside the auth callback
+    }
+  });
+  sb.auth.getSession().then(function (r) {
+    if (!r.data.session) { S.view = 'auth'; render(); }
+  });
+})();

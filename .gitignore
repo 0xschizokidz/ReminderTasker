@@ -1,0 +1,13 @@
+# secrets: never commit
+tools/vapid-keys.json
+tools/notification-test/**/vapid-keys.json
+.env
+.env.*
+subscription*.json
+# local
+node_modules/
+tests/webtest/
+tests/.webpush_extract.mjs
+tests/vapid*.json
+*.png.tmp
+.DS_Store

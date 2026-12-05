@@ -1,0 +1,333 @@
+-- =====================================================================
+-- Family app: database schema (MVP)
+-- Paste the whole file into Supabase > SQL Editor > New query > Run.
+-- Safe to run once on a fresh project.
+--
+-- Every table carries household_id and is protected by row-level security
+-- (RLS): a signed-in person only ever sees households they belong to.
+-- =====================================================================
+
+-- ---------- Tables ----------
+
+create table public.households (
+  id                       uuid primary key default gen_random_uuid(),
+  name                     text not null check (char_length(name) between 1 and 60),
+  timezone                 text not null default 'Asia/Kuala_Lumpur',
+  morning_summary_time     time not null default '07:00',
+  morning_summary_enabled  boolean not null default true,
+  last_summary_on          date,                       -- set by the reminder job
+  common_tasks             text[] not null default array['Rubbish','Laundry','Groceries'],
+  created_at               timestamptz not null default now()
+);
+
+create table public.members (
+  id            uuid primary key default gen_random_uuid(),
+  household_id  uuid not null references public.households(id) on delete cascade,
+  user_id       uuid references auth.users(id) on delete set null,  -- null until their device joins
+  display_name  text not null check (char_length(display_name) between 1 and 30),
+  role          text not null check (role in ('adult','child')),
+  managed_by    uuid,                                   -- the parent who created a child profile
+  avatar_color  text not null default '#B9A8FF' check (avatar_color ~ '^#[0-9A-Fa-f]{6}$'),
+  created_at    timestamptz not null default now(),
+  unique (household_id, user_id),
+  unique (id, household_id)                             -- lets other tables check "same household"
+);
+alter table public.members
+  add constraint members_managed_by_fk foreign key (managed_by, household_id)
+  references public.members(id, household_id) on delete set null (managed_by);
+
+create table public.tasks (
+  id            uuid primary key default gen_random_uuid(),
+  household_id  uuid not null references public.households(id) on delete cascade,
+  title         text not null check (char_length(title) between 1 and 120),
+  notes         text check (char_length(notes) <= 1000),
+  assignee_id   uuid,                                   -- null = "Up for grabs"
+  created_by    uuid,
+  due_on        date,                                   -- null = anytime
+  due_time      time,                                   -- optional time of day
+  remind_at     timestamptz,                            -- set-time reminder (null = none)
+  reminded_at   timestamptz,                            -- set by the reminder job
+  status        text not null default 'open' check (status in ('open','done')),
+  done_at       timestamptz,
+  done_by       uuid,
+  recurrence    text,                                   -- reserved for kids' chores (v1.1)
+  created_at    timestamptz not null default now(),
+  updated_at    timestamptz not null default now(),
+  foreign key (assignee_id, household_id) references public.members(id, household_id) on delete set null (assignee_id),
+  foreign key (created_by,  household_id) references public.members(id, household_id) on delete set null (created_by),
+  foreign key (done_by,     household_id) references public.members(id, household_id) on delete set null (done_by)
+);
+create index tasks_household_idx on public.tasks (household_id, status, due_on);
+create index tasks_remind_idx on public.tasks (remind_at) where reminded_at is null and status = 'open';
+
+create table public.shopping_items (
+  id             uuid primary key default gen_random_uuid(),
+  household_id   uuid not null references public.households(id) on delete cascade,
+  name           text not null check (char_length(name) between 1 and 80),
+  quantity_text  text check (char_length(quantity_text) <= 30),
+  checked        boolean not null default false,
+  checked_by     uuid,
+  checked_at     timestamptz,
+  created_by     uuid,
+  created_at     timestamptz not null default now(),
+  updated_at     timestamptz not null default now(),
+  foreign key (checked_by, household_id) references public.members(id, household_id) on delete set null (checked_by),
+  foreign key (created_by, household_id) references public.members(id, household_id) on delete set null (created_by)
+);
+create index shopping_household_idx on public.shopping_items (household_id);
+
+create table public.push_subscriptions (
+  id            uuid primary key default gen_random_uuid(),
+  member_id     uuid not null references public.members(id) on delete cascade,
+  endpoint      text not null unique,
+  p256dh        text not null,
+  auth          text not null,
+  user_agent    text,
+  created_at    timestamptz not null default now()
+);
+
+create table public.invites (
+  id            uuid primary key default gen_random_uuid(),
+  household_id  uuid not null references public.households(id) on delete cascade,
+  member_id     uuid not null references public.members(id) on delete cascade,
+  code          text not null unique,
+  created_by    uuid references public.members(id) on delete set null,
+  expires_at    timestamptz not null default now() + interval '7 days',
+  used_at       timestamptz,
+  created_at    timestamptz not null default now()
+);
+
+-- For the iPad family screen later (no UI yet).
+create table public.screen_tokens (
+  id            uuid primary key default gen_random_uuid(),
+  household_id  uuid not null references public.households(id) on delete cascade,
+  token_hash    text not null unique,
+  created_at    timestamptz not null default now(),
+  revoked_at    timestamptz
+);
+
+-- ---------- Helper functions (used by the security rules) ----------
+
+create or replace function public.my_member_id(hh uuid)
+returns uuid language sql stable security definer set search_path = '' as $$
+  select m.id from public.members m where m.household_id = hh and m.user_id = auth.uid()
+$$;
+
+create or replace function public.is_member(hh uuid)
+returns boolean language sql stable security definer set search_path = '' as $$
+  select exists (select 1 from public.members m where m.household_id = hh and m.user_id = auth.uid())
+$$;
+
+create or replace function public.is_adult(hh uuid)
+returns boolean language sql stable security definer set search_path = '' as $$
+  select exists (select 1 from public.members m
+                 where m.household_id = hh and m.user_id = auth.uid() and m.role = 'adult')
+$$;
+
+-- ---------- Triggers: fill in who did what, so clients can't fake it ----------
+
+create or replace function public.tasks_stamp()
+returns trigger language plpgsql security definer set search_path = '' as $$
+declare me uuid := public.my_member_id(new.household_id);
+begin
+  if tg_op = 'INSERT' then
+    new.created_by := me;
+    new.created_at := now();
+  else
+    new.household_id := old.household_id;              -- tasks never move household
+    -- keep stamps; only allow them to be cleared (when that member is removed)
+    new.created_by   := case when new.created_by is null then null else old.created_by end;
+    new.created_at   := old.created_at;
+    if new.remind_at is distinct from old.remind_at then new.reminded_at := null; end if;
+  end if;
+  if new.status = 'done' and (tg_op = 'INSERT' or old.status <> 'done') then
+    new.done_at := now(); new.done_by := me;
+  elsif new.status = 'open' then
+    new.done_at := null; new.done_by := null;
+  elsif tg_op = 'UPDATE' then
+    new.done_at := old.done_at;
+    new.done_by := case when new.done_by is null then null else old.done_by end;
+  end if;
+  new.updated_at := now();
+  return new;
+end $$;
+create trigger tasks_stamp before insert or update on public.tasks
+  for each row execute function public.tasks_stamp();
+
+create or replace function public.shopping_stamp()
+returns trigger language plpgsql security definer set search_path = '' as $$
+declare me uuid := public.my_member_id(new.household_id);
+begin
+  if tg_op = 'INSERT' then
+    new.created_by := me; new.created_at := now();
+  else
+    new.household_id := old.household_id; new.created_at := old.created_at;
+    new.created_by := case when new.created_by is null then null else old.created_by end;
+  end if;
+  if new.checked and (tg_op = 'INSERT' or not old.checked) then
+    new.checked_at := now(); new.checked_by := me;
+  elsif not new.checked then
+    new.checked_at := null; new.checked_by := null;
+  elsif tg_op = 'UPDATE' then
+    new.checked_at := old.checked_at;
+    new.checked_by := case when new.checked_by is null then null else old.checked_by end;
+  end if;
+  new.updated_at := now();
+  return new;
+end $$;
+create trigger shopping_stamp before insert or update on public.shopping_items
+  for each row execute function public.shopping_stamp();
+
+create or replace function public.members_stamp()
+returns trigger language plpgsql security definer set search_path = '' as $$
+begin
+  if tg_op = 'INSERT' and auth.uid() is not null then
+    new.managed_by := case when new.role = 'child' then public.my_member_id(new.household_id) end;
+  end if;
+  return new;
+end $$;
+create trigger members_stamp before insert on public.members
+  for each row execute function public.members_stamp();
+
+-- A household must always keep at least one adult with a device.
+create or replace function public.members_keep_an_adult()
+returns trigger language plpgsql security definer set search_path = '' as $$
+begin
+  if old.role = 'adult' and old.user_id is not null
+     and exists (select 1 from public.households h where h.id = old.household_id)
+     and not exists (select 1 from public.members m
+                     where m.household_id = old.household_id and m.role = 'adult'
+                       and m.user_id is not null and m.id <> old.id) then
+    raise exception 'A household needs at least one adult.';
+  end if;
+  return old;
+end $$;
+create trigger members_keep_an_adult before delete on public.members
+  for each row execute function public.members_keep_an_adult();
+
+-- ---------- Actions the app calls (RPC) ----------
+
+-- First adult creates the household and becomes its first member.
+create or replace function public.create_household(p_name text, p_display_name text, p_color text default '#B9A8FF')
+returns uuid language plpgsql security definer set search_path = '' as $$
+declare hh uuid;
+begin
+  if auth.uid() is null then raise exception 'Please sign in first.'; end if;
+  if coalesce((auth.jwt() ->> 'is_anonymous')::boolean, false) then
+    raise exception 'Sign in with email to create a household.';
+  end if;
+  insert into public.households (name) values (trim(p_name)) returning id into hh;
+  insert into public.members (household_id, user_id, display_name, role, avatar_color)
+  values (hh, auth.uid(), trim(p_display_name), 'adult', coalesce(p_color, '#B9A8FF'));
+  return hh;
+end $$;
+
+-- A parent makes a one-time join code for a member's device (valid 7 days).
+create or replace function public.create_invite(p_member_id uuid)
+returns text language plpgsql security definer set search_path = '' as $$
+declare hh uuid; c text; alphabet text := 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; i int;
+begin
+  select household_id into hh from public.members where id = p_member_id;
+  if hh is null or not public.is_adult(hh) then raise exception 'Only a parent in this household can do that.'; end if;
+  delete from public.invites where member_id = p_member_id and used_at is null;   -- one live code per person
+  loop
+    c := '';
+    for i in 1..8 loop
+      c := c || substr(alphabet, 1 + floor(random() * length(alphabet))::int, 1);
+    end loop;
+    exit when not exists (select 1 from public.invites where code = c);
+  end loop;
+  insert into public.invites (household_id, member_id, code, created_by)
+  values (hh, p_member_id, c, public.my_member_id(hh));
+  return c;
+end $$;
+
+-- A device (adult signed in by email, or a kid's device signed in anonymously) joins with a code.
+create or replace function public.redeem_invite(p_code text)
+returns uuid language plpgsql security definer set search_path = '' as $$
+declare inv public.invites; mem public.members;
+begin
+  if auth.uid() is null then raise exception 'Please sign in first.'; end if;
+  select * into inv from public.invites
+   where code = upper(replace(trim(p_code), ' ', '')) and used_at is null and expires_at > now()
+   for update;
+  if inv.id is null then raise exception 'That code is not valid or has expired. Ask a parent for a new one.'; end if;
+  select * into mem from public.members where id = inv.member_id;
+  if coalesce((auth.jwt() ->> 'is_anonymous')::boolean, false) and mem.role = 'adult' then
+    raise exception 'Adults join by signing in with email first.';
+  end if;
+  if exists (select 1 from public.members where household_id = inv.household_id
+             and user_id = auth.uid() and id <> mem.id) then
+    raise exception 'This device is already in that household as someone else.';
+  end if;
+  update public.members set user_id = auth.uid() where id = mem.id;   -- replaces any old device
+  update public.invites set used_at = now() where id = inv.id;
+  return inv.household_id;
+end $$;
+
+-- Save this device's notification subscription for the signed-in member.
+create or replace function public.save_push_subscription(p_household uuid, p_endpoint text, p_p256dh text, p_auth text, p_user_agent text)
+returns void language plpgsql security definer set search_path = '' as $$
+declare me uuid := public.my_member_id(p_household);
+begin
+  if me is null then raise exception 'Not a member of this household.'; end if;
+  delete from public.push_subscriptions where endpoint = p_endpoint;
+  insert into public.push_subscriptions (member_id, endpoint, p256dh, auth, user_agent)
+  values (me, p_endpoint, p_p256dh, p_auth, left(p_user_agent, 300));
+end $$;
+
+revoke execute on function public.create_household(text, text, text) from anon, public;
+revoke execute on function public.create_invite(uuid) from anon, public;
+revoke execute on function public.redeem_invite(text) from anon, public;
+revoke execute on function public.save_push_subscription(uuid, text, text, text, text) from anon, public;
+grant execute on function public.create_household(text, text, text) to authenticated;
+grant execute on function public.create_invite(uuid) to authenticated;
+grant execute on function public.redeem_invite(text) to authenticated;
+grant execute on function public.save_push_subscription(uuid, text, text, text, text) to authenticated;
+
+-- ---------- Row-level security ----------
+
+alter table public.households         enable row level security;
+alter table public.members            enable row level security;
+alter table public.tasks              enable row level security;
+alter table public.shopping_items     enable row level security;
+alter table public.push_subscriptions enable row level security;
+alter table public.invites            enable row level security;
+alter table public.screen_tokens      enable row level security;   -- no policies yet = no access
+
+create policy "members read household"  on public.households for select to authenticated using (public.is_member(id));
+create policy "adults edit household"   on public.households for update to authenticated using (public.is_adult(id)) with check (public.is_adult(id));
+
+create policy "members see members"     on public.members for select to authenticated using (public.is_member(household_id));
+create policy "adults add members"      on public.members for insert to authenticated
+  with check (public.is_adult(household_id) and user_id is null);
+create policy "adults or self edit"     on public.members for update to authenticated
+  using (public.is_adult(household_id) or user_id = auth.uid())
+  with check (public.is_member(household_id));
+create policy "adults remove members"   on public.members for delete to authenticated
+  using (public.is_adult(household_id));
+-- Only names and colours can be edited directly; roles and device links change through the functions above.
+revoke update on public.members from authenticated;
+grant update (display_name, avatar_color) on public.members to authenticated;
+
+create policy "members read tasks"      on public.tasks for select to authenticated using (public.is_member(household_id));
+create policy "members add tasks"       on public.tasks for insert to authenticated with check (public.is_member(household_id));
+create policy "members edit tasks"      on public.tasks for update to authenticated using (public.is_member(household_id)) with check (public.is_member(household_id));
+create policy "adult or creator delete" on public.tasks for delete to authenticated
+  using (public.is_adult(household_id) or created_by = public.my_member_id(household_id));
+
+create policy "members read shopping"   on public.shopping_items for select to authenticated using (public.is_member(household_id));
+create policy "members add shopping"    on public.shopping_items for insert to authenticated with check (public.is_member(household_id));
+create policy "members edit shopping"   on public.shopping_items for update to authenticated using (public.is_member(household_id)) with check (public.is_member(household_id));
+create policy "members delete shopping" on public.shopping_items for delete to authenticated using (public.is_member(household_id));
+
+create policy "own subscriptions"       on public.push_subscriptions for select to authenticated
+  using (exists (select 1 from public.members m where m.id = member_id and m.user_id = auth.uid()));
+create policy "remove own subscription" on public.push_subscriptions for delete to authenticated
+  using (exists (select 1 from public.members m where m.id = member_id and m.user_id = auth.uid()));
+
+create policy "adults see invites"      on public.invites for select to authenticated using (public.is_adult(household_id));
+create policy "adults cancel invites"   on public.invites for delete to authenticated using (public.is_adult(household_id));
+
+-- ---------- Live updates ----------
+alter publication supabase_realtime add table public.tasks, public.shopping_items, public.members;
