@@ -74,20 +74,41 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
   const p2 = await ctx.newPage(); p2.on('pageerror', e => errs.push('p2 ' + e.message));
   await p2.goto(URL); await sleep(700);
   await p.click('button[data-tab=shopping]'); await p2.click('button[data-tab=shopping]');
+  // items with no shop go to "Any shop"
   await p.fill('#add-item', 'Milk x2'); await p.press('#add-item', 'Enter'); await sleep(150);
   for (const it of ['Eggs', 'Rice 5kg', 'Bananas']) { await p.fill('#add-item', it); await p.press('#add-item', 'Enter'); await sleep(150); }
   await sleep(400);
-  console.log('phone 2 sees:', await p2.$$eval('.card .t', e => e.map(x => x.textContent)));
-  await p2.click('.card:has-text("Eggs") .chk'); await sleep(400);
-  console.log('phone 1 trolley:', await p.textContent('.m b'));
+  console.log('phone 2 sees:', await p2.$$eval('.irow .inm', e => e.map(x => x.textContent)));
+  await p2.click('.irow:has-text("Eggs") .itick'); await sleep(400);
+  console.log('phone 1 trolley:', await p.textContent('.shopcard.any .sinfo .small'));
   // offline on phone 1
   await ctx.setOffline(true); await p.evaluate(() => window.dispatchEvent(new Event('offline')));
-  await p.click('.card:has-text("Milk") .chk'); await sleep(300);
+  await p.click('.irow:has-text("Milk") .itick'); await sleep(300);
   console.log('offline banner:', await p.textContent('.banner'));
   await p.screenshot({ path: 'shot-2-shopping-offline.png' });
   await ctx.setOffline(false); await p.evaluate(() => window.dispatchEvent(new Event('online'))); await sleep(1200);
-  console.log('after reconnect, phone 2 trolley:', await p2.textContent('.m b'), '| outbox:', await p.evaluate(() => localStorage.getItem('fam.outbox')));
+  console.log('after reconnect, phone 2 trolley:', await p2.textContent('.shopcard.any .sinfo .small'), '| outbox:', await p.evaluate(() => localStorage.getItem('fam.outbox')));
   await p.screenshot({ path: 'shot-2b-shopping.png' });
+
+  // Shops: make Watsons, add to it, tick the whole shop off, move an item there, clear
+  await p.click('button[data-act=new-shop]'); await sleep(200);
+  await p.click('form[data-form=shop] button[data-act=shop-suggest]:has-text("Watsons")');
+  await p.click('form[data-form=shop] button:has-text("Add shop")'); await sleep(300);
+  console.log('add box after new shop:', await p.getAttribute('#add-item', 'placeholder'));
+  for (const it of ['Shampoo', 'Vitamin C']) { await p.fill('#add-item', it); await p.press('#add-item', 'Enter'); await sleep(150); }
+  await sleep(400);
+  console.log('shop cards:', await p.$$eval('.shopcard .sname', e => e.map(x => x.firstChild.textContent.trim())));
+  console.log('phone 2 Watsons items:', await p2.$$eval('.shopcard:has-text("Watsons") .inm', e => e.map(x => x.textContent)));
+  await p.click('.shopcard:has-text("Watsons") .bigtick'); await sleep(400);
+  console.log('Watsons after shop tick:', (await p.textContent('.shopcard.done:has-text("Watsons")')).replace(/\s+/g, ' ').trim(),
+    '| phone 2 done cards:', await p2.$$eval('.shopcard.done .sname', e => e.map(x => x.firstChild.textContent.trim())));
+  await p.click('.irow:has-text("Bananas") .ibody'); await sleep(200);
+  await p.selectOption('form[data-form=item] select[name=shop]', { label: 'Watsons' });
+  await p.click('form[data-form=item] button:has-text("Save")'); await sleep(300);
+  console.log('Watsons after moving Bananas:', await p.textContent('.shopcard:has-text("Watsons") .sinfo .small'));
+  await p.click('.shopcard:has-text("Watsons") button[data-act=clear-shop]'); await sleep(300);
+  console.log('Watsons after clear:', await p.$$eval('.shopcard:has-text("Watsons") .inm', e => e.map(x => x.textContent)));
+  await p.screenshot({ path: 'shot-9-shops.png', fullPage: true });
 
   // Family: add kid, get code
   await p.click('button[data-tab=family]'); await sleep(200);
@@ -97,6 +118,12 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
   console.log('code sheet:', (await p.textContent('.sheet')).slice(0, 80));
   await p.click('.sheet button:has-text("Close")');
   await p.screenshot({ path: 'shot-4-family.png', fullPage: true });
+  // a parent deletes a shop: its items move to Any shop
+  await p.click('.card:has-text("Watsons") [data-act=edit-shop]'); await sleep(200);
+  await p.click('button[data-act=delete-shop]'); await p.click('button[data-act=delete-shop]'); await sleep(400);
+  await p.click('button[data-tab=shopping]'); await sleep(200);
+  console.log('after deleting Watsons, Any shop has:', await p.$$eval('.shopcard.any .inm', e => e.map(x => x.textContent)));
+  await p.click('button[data-tab=family]'); await sleep(200);
   // Chores: Mum sets two repeating chores for Khayla
   const todayName = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][new Date().getDay()];
   await p.click('button[data-tab=chores]'); await sleep(200);
@@ -116,6 +143,32 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
   await p.click('.tt tr:has-text("Piano practice") td.name'); await sleep(200);
   console.log('edit sheet days on:', await p.$$eval('form[data-form=chore] button[data-act=chore-day].sel', e => e.length));
   await p.click('.sheet button:has-text("Close")');
+  // Up for grabs (weekly, every day) and monthly chores
+  await p.click('button[data-act=new-chore]'); await sleep(200);
+  await p.fill('form[data-form=chore] input[name=title]', 'Wash car');
+  await p.selectOption('form[data-form=chore] select[name=member]', '');
+  await p.click('form[data-form=chore] button:has-text("Add")'); await sleep(300);
+  await p.click('button[data-act=new-chore]'); await sleep(200);
+  await p.fill('form[data-form=chore] input[name=title]', 'Clean aircond filter');
+  await p.selectOption('form[data-form=chore] select[name=member]', '');
+  await p.click('button[data-act=chore-repeat][data-v=monthly]'); await sleep(100);
+  console.log('monthly sheet keeps days:', (await p.$$('form[data-form=chore] button[data-act=chore-day]')).length, '| default:', await p.textContent('form[data-form=chore] .repeat-sum'));
+  await p.click('button[data-act=chore-week][data-v="0"]'); await sleep(100);
+  console.log('any-week summary:', await p.textContent('form[data-form=chore] .repeat-sum'));
+  await p.click('form[data-form=chore] button:has-text("Add")'); await sleep(300);
+  console.log('anyone timetable:', await p.$$eval('.tt td.name', e => e.map(x => x.textContent)), '| this month:', await p.$$eval('.mrow .m', e => e.map(x => x.textContent)));
+  // a monthly chore for Khayla on this week of the month, any weekday -> due today
+  const now = new Date(), dim = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
+  const wk = now.getDate() + 7 > dim ? 5 : Math.ceil(now.getDate() / 7);
+  await p.click('button[data-act=chores-for]:has-text("Khayla")'); await sleep(150);
+  await p.click('button[data-act=new-chore]'); await sleep(200);
+  await p.fill('form[data-form=chore] input[name=title]', 'Big tidy');
+  await p.click('button[data-act=chore-repeat][data-v=monthly]'); await sleep(100);
+  await p.click(`button[data-act=chore-week][data-v="${wk}"]`); await sleep(100);
+  await p.click('button[data-act=chore-every][data-v="3"]'); await sleep(100);
+  console.log('nth-week summary:', await p.textContent('form[data-form=chore] .repeat-sum'));
+  await p.click('form[data-form=chore] button:has-text("Add")'); await sleep(300);
+  console.log('Khayla this month:', await p.$$eval('.mrow .t', e => e.map(x => x.textContent)), await p.$$eval('.mrow .m', e => e.map(x => x.textContent)));
   await p.screenshot({ path: 'shot-7-chores-parent.png', fullPage: true });
   await p.click('button[data-tab=family]'); await sleep(200);
   // Kid joins on page 2 after sign out of p1 (same storage): simulate new device
@@ -125,11 +178,16 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
   console.log('kid header:', await p.textContent('h1'));
   console.log('kid sees tasks:', await p.$$eval('.card .t', e => e.map(x => x.textContent)));
   await p.click('button[data-tab=family]'); await sleep(200);
-  console.log('kid sees add-person button:', !!(await p.$('text=+ Add a person')), '| summary form:', !!(await p.$('form[data-form=summary]')));
+  console.log('kid sees add-person button:', !!(await p.$('text=+ Add a person')), '| summary form:', !!(await p.$('form[data-form=summary]')), '| shop settings:', !!(await p.$('[data-act=edit-shop]')));
   // Kid: today's chores on Today, tick one, timetable is read-only for editing
   await p.click('button[data-tab=today]'); await sleep(200);
   console.log('kid chores today:', await p.$$eval('h2:has-text("Chores today") + .stack .t', e => e.map(x => x.textContent)));
   console.log('kid ring before:', await p.getAttribute('.ring', 'aria-label'));
+  console.log('kid up for grabs:', await p.$$eval('.card.grab .t', e => e.map(x => x.textContent)));
+  await p.click('.card.grab:has-text("Wash car") button[data-act=chore-grab]'); await sleep(300);
+  console.log('after grab, kid chores today:', await p.$$eval('h2:has-text("Chores today") + .stack .t', e => e.map(x => x.textContent)), '| grabs left:', await p.$$eval('.card.grab .t', e => e.map(x => x.textContent)));
+  await p.click('.card:has-text("Wash car") .chk'); await sleep(300);
+  await p.click('.card:has-text("Big tidy") .chk'); await sleep(300);
   await p.click('.card:has-text("Make bed") .chk'); await sleep(300);
   console.log('kid ring after:', await p.getAttribute('.ring', 'aria-label'), '|', await p.textContent('.head2'));
   await p.click('button[data-tab=chores]'); await sleep(200);
@@ -137,7 +195,12 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     '| streak:', await p.textContent('.head .pill').catch(() => 'none'));
   const db3 = await p.evaluate(() => JSON.parse(localStorage.getItem('mockdb')));
   const kidId = db3.members.find(m => m.display_name === 'Khayla').id;
-  console.log('tick saved by kid:', db3.chore_done.length === 1 && db3.chore_done[0].done_by === kidId);
+  const madeBed = db3.chore_done.filter(d => db3.chores.find(c => c.id === d.chore_id).title === 'Make bed');
+  console.log('tick saved by kid:', madeBed.length === 1 && madeBed[0].done_by === kidId);
+  const wash = db3.chore_done.find(d => db3.chores.find(c => c.id === d.chore_id).title === 'Wash car');
+  const tidy = db3.chore_done.find(d => db3.chores.find(c => c.id === d.chore_id).title === 'Big tidy');
+  console.log('grab saved: claimed by kid', wash && wash.claimed_by === kidId, '| done by kid', wash && wash.done_by === kidId,
+    '| monthly tick on 1st of month:', tidy && tidy.on_date === new Date().toISOString().slice(0, 8) + '01');
   await p.screenshot({ path: 'shot-8-chores-kid.png', fullPage: true });
   // Themes: a kid picks their own; it applies at once and only on this phone
   await p.click('button[data-tab=family]'); await sleep(200);

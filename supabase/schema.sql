@@ -477,3 +477,130 @@ do $$ begin
     alter publication supabase_realtime add table public.chore_done;
   end if;
 end $$;
+
+-- ---------- Shops: a shopping list per shop (Watsons, MR DIY, ...) ----------
+-- Each family makes its own shops. An item with no shop is "Any shop".
+-- Anyone in the family can add a shop; parents rename or delete them.
+-- Deleting a shop keeps its items: they move to "Any shop".
+
+create table if not exists public.shops (
+  id            uuid primary key default gen_random_uuid(),
+  household_id  uuid not null references public.households(id) on delete cascade,
+  name          text not null check (char_length(name) between 1 and 40),
+  created_by    uuid,
+  created_at    timestamptz not null default now(),
+  unique (id, household_id),
+  foreign key (created_by, household_id) references public.members(id, household_id) on delete set null (created_by)
+);
+create index if not exists shops_household_idx on public.shops (household_id);
+
+alter table public.shopping_items add column if not exists shop_id uuid;
+do $$ begin
+  if not exists (select 1 from pg_constraint where conname = 'shopping_items_shop_fk') then
+    alter table public.shopping_items add constraint shopping_items_shop_fk
+      foreign key (shop_id, household_id) references public.shops(id, household_id) on delete set null (shop_id);
+  end if;
+end $$;
+
+create or replace function public.shops_stamp()
+returns trigger language plpgsql security definer set search_path = '' as $$
+begin
+  if tg_op = 'INSERT' then
+    new.created_by := public.my_member_id(new.household_id);
+    new.created_at := now();
+  else
+    new.household_id := old.household_id;
+    new.created_at   := old.created_at;
+    new.created_by   := case when new.created_by is null then null else old.created_by end;
+  end if;
+  new.name := trim(new.name);
+  return new;
+end $$;
+drop trigger if exists shops_stamp on public.shops;
+create trigger shops_stamp before insert or update on public.shops
+  for each row execute function public.shops_stamp();
+
+-- table access (newer Supabase projects don't grant it automatically); RLS below limits rows
+grant select, insert, update, delete on public.shops to authenticated, service_role;
+revoke all on public.shops from anon;
+revoke truncate, references, trigger on public.shops from authenticated;
+
+alter table public.shops enable row level security;
+drop policy if exists "members read shops"   on public.shops;
+drop policy if exists "members add shops"    on public.shops;
+drop policy if exists "adults rename shops"  on public.shops;
+drop policy if exists "adults remove shops"  on public.shops;
+create policy "members read shops"  on public.shops for select to authenticated using (public.is_member(household_id));
+create policy "members add shops"   on public.shops for insert to authenticated with check (public.is_member(household_id));
+create policy "adults rename shops" on public.shops for update to authenticated using (public.is_adult(household_id)) with check (public.is_adult(household_id));
+create policy "adults remove shops" on public.shops for delete to authenticated using (public.is_adult(household_id));
+
+do $$ begin
+  if not exists (select 1 from pg_publication_tables where pubname = 'supabase_realtime' and tablename = 'shops') then
+    alter publication supabase_realtime add table public.shops;
+  end if;
+end $$;
+
+-- ---------- Chores, part 2: up-for-grabs chores and monthly chores ----------
+-- member_id null = "Anyone (up for grabs)": anyone in the family can grab it for
+-- that day (or month) and tick it. claimed_by records who grabbed it.
+-- repeat 'monthly' uses month_week (1-4 = 1st-4th week, 5 = last week, 0 = any
+-- day that month) with the chosen weekdays, every 1, 2, 3 or 6 months.
+-- A monthly chore's tick is stored on the first day of its month.
+
+alter table public.chores alter column member_id drop not null;
+alter table public.chores add column if not exists repeat text not null default 'weekly';
+alter table public.chores add column if not exists month_week smallint;
+alter table public.chores add column if not exists every_months smallint not null default 1;
+do $$ begin
+  if not exists (select 1 from pg_constraint where conname = 'chores_repeat_check') then
+    alter table public.chores add constraint chores_repeat_check check (
+      repeat in ('weekly', 'monthly')
+      and (repeat = 'weekly' or (month_week is not null and month_week between 0 and 5))
+      and every_months in (1, 2, 3, 6));
+  end if;
+end $$;
+
+alter table public.chore_done add column if not exists claimed_by uuid;
+do $$ begin
+  if not exists (select 1 from pg_constraint where conname = 'chore_done_claimed_by_fk') then
+    alter table public.chore_done add constraint chore_done_claimed_by_fk
+      foreign key (claimed_by, household_id) references public.members(id, household_id) on delete set null (claimed_by);
+  end if;
+end $$;
+
+create or replace function public.chore_done_stamp()
+returns trigger language plpgsql security definer set search_path = '' as $$
+declare me uuid := public.my_member_id(new.household_id);
+begin
+  if tg_op = 'UPDATE' then
+    new.household_id := old.household_id; new.chore_id := old.chore_id; new.on_date := old.on_date;
+  end if;
+  if new.done and (tg_op = 'INSERT' or not old.done) then
+    new.done_by := me; new.done_at := now();
+  elsif not new.done then
+    new.done_by := null; new.done_at := null;
+  else
+    new.done_at := old.done_at;
+    new.done_by := case when new.done_by is null then null else old.done_by end;
+  end if;
+  -- grabbing an up-for-grabs chore is only ever for yourself
+  if new.claimed_by is not null and (tg_op = 'INSERT' or old.claimed_by is distinct from new.claimed_by) then
+    new.claimed_by := me;
+  end if;
+  new.updated_at := now();
+  return new;
+end $$;
+
+-- A parent can tick any chore in the household; anyone else their own, or one that's up for grabs.
+create or replace function public.can_tick_chore(p_chore uuid)
+returns boolean language sql stable security definer set search_path = '' as $$
+  select exists (select 1 from public.chores c where c.id = p_chore
+                 and (public.is_adult(c.household_id)
+                      or c.member_id = public.my_member_id(c.household_id)
+                      or (c.member_id is null and public.is_member(c.household_id))))
+$$;
+
+-- ticks can be flipped and grabbed, never otherwise edited
+revoke update on public.chore_done from authenticated;
+grant update (done, claimed_by) on public.chore_done to authenticated;

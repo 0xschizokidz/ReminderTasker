@@ -144,6 +144,62 @@ select public.expect_error(format($$insert into chore_done(household_id,chore_id
 select public.expect_error(format($$insert into chores(household_id,member_id,title,days) values (%L,%L,'x','{1}')$$, :'hh2', :'kid'),'chore for member of other household');
 reset role;
 
+-- Shops: anyone in the family adds one; parents rename or delete; deleting keeps the items
+select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-00000000000a',false), set_config('request.jwt.claims','{"is_anonymous":false}',false);
+set role authenticated;
+insert into shops(household_id,name) values (:'hh','  Watsons ') returning id as shop1 \gset
+select public.assert((select name from shops where id=:'shop1')='Watsons','shop name trimmed');
+select public.assert((select created_by from shops where id=:'shop1')=:'mum'::uuid,'shop created_by stamped');
+insert into shopping_items(household_id,name,shop_id) values (:'hh','Shampoo',:'shop1') returning id as si1 \gset
+reset role;
+select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-0000000000c2',false), set_config('request.jwt.claims','{"is_anonymous":true}',false);
+set role authenticated;
+select public.assert((select count(*) from shops)=1,'kid sees family shops');
+insert into shops(household_id,name) values (:'hh','MR DIY') returning id as shop2 \gset
+update shops set name='Kid shop' where id=:'shop1';   -- 0 rows: only parents rename
+delete from shops where id=:'shop1';                  -- 0 rows: only parents delete
+reset role;
+select public.assert((select name from shops where id=:'shop1')='Watsons','kid could not rename or delete shop');
+select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-0000000000ee',false), set_config('request.jwt.claims','{"is_anonymous":false}',false);
+set role authenticated;
+select public.assert((select count(*) from shops)=0,'stranger sees no shops');
+select public.expect_error(format($$insert into shopping_items(household_id,name,shop_id) values (%L,'x',%L)$$, :'hh2', :'shop1'),'item cannot use another family''s shop');
+reset role;
+select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-00000000000a',false), set_config('request.jwt.claims','{"is_anonymous":false}',false);
+set role authenticated;
+update shops set name='Watsons Mid Valley' where id=:'shop1';
+select public.assert((select name from shops where id=:'shop1')='Watsons Mid Valley','parent renames shop');
+delete from shops where id=:'shop1';
+select public.assert((select shop_id from shopping_items where id=:'si1') is null,'deleting a shop moves its items to any shop');
+select public.assert((select count(*) from shopping_items where id=:'si1')=1,'item kept after shop deleted');
+reset role;
+
+-- Up-for-grabs and monthly chores
+select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-00000000000a',false), set_config('request.jwt.claims','{"is_anonymous":false}',false);
+set role authenticated;
+insert into chores(household_id,member_id,title,days) values (:'hh',null,'Wash car','{6}') returning id as cg \gset
+insert into chores(household_id,member_id,title,days,repeat,month_week,every_months) values (:'hh',null,'Clean aircond filter','{6}','monthly',1,1) returning id as cm \gset
+select public.expect_error(format($$insert into chores(household_id,member_id,title,days,repeat,month_week,every_months) values (%L,null,'x','{1}','monthly',1,4)$$, :'hh'),'every 4 months not allowed');
+select public.expect_error(format($$insert into chores(household_id,member_id,title,days,repeat) values (%L,null,'x','{1}','monthly')$$, :'hh'),'monthly needs which week');
+select public.expect_error(format($$insert into chores(household_id,member_id,title,days,repeat) values (%L,null,'x','{1}','yearly')$$, :'hh'),'only weekly or monthly');
+reset role;
+select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-0000000000c2',false), set_config('request.jwt.claims','{"is_anonymous":true}',false);
+set role authenticated;
+insert into chore_done(household_id,chore_id,on_date,done,claimed_by) values (:'hh',:'cg',current_date,false,:'mum') returning id as gd \gset
+select public.assert((select claimed_by from chore_done where id=:'gd')=:'kid'::uuid,'grab is always for yourself');
+update chore_done set done=true where id=:'gd';
+select public.assert((select done_by from chore_done where id=:'gd')=:'kid'::uuid,'kid ticks an up-for-grabs chore');
+update chore_done set claimed_by=:'mum' where id=:'gd';
+select public.assert((select claimed_by from chore_done where id=:'gd')=:'kid'::uuid,'cannot hand a grab to someone else');
+insert into chore_done(household_id,chore_id,on_date) values (:'hh',:'cm',date_trunc('month', current_date)::date);
+select public.assert((select count(*) from chore_done where chore_id=:'cm')=1,'monthly chore ticked once for the month');
+select public.expect_error(format($$insert into chore_done(household_id,chore_id,on_date) values (%L,%L,date_trunc('month', current_date)::date)$$, :'hh', :'cm'),'monthly tick only once per month');
+reset role;
+select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-0000000000ee',false), set_config('request.jwt.claims','{"is_anonymous":false}',false);
+set role authenticated;
+select public.expect_error(format($$insert into chore_done(household_id,chore_id,on_date) values (%L,%L,current_date+1)$$, :'hh', :'cg'),'stranger cannot grab our chore');
+reset role;
+
 -- Dad signs in by email and joins
 select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-00000000000b',false), set_config('request.jwt.claims','{"is_anonymous":false}',false);
 set role authenticated;

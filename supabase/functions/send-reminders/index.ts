@@ -124,6 +124,25 @@ function isoWeekday(ymd: string): number {
   const [y, m, d] = ymd.split('-').map(Number);
   return ((new Date(Date.UTC(y, m - 1, d)).getUTCDay() + 6) % 7) + 1;   // Monday = 1 ... Sunday = 7
 }
+type Chore = { id: string; title: string; member_id: string | null; due_time: string | null; days: number[];
+  repeat: string; month_week: number | null; every_months: number; created_at: string };
+type Tick = { chore_id: string; on_date: string; done: boolean; claimed_by: string | null };
+
+// Is this chore on today's list? Same rules as the app: weekly on its days; monthly on its
+// set day, or for "any day" chores in the month's last week until done.
+function choreDueToday(c: Chore, ymd: string, ticks: Tick[]): boolean {
+  const created = String(c.created_at).slice(0, 10);
+  if (created > ymd || !c.days.includes(isoWeekday(ymd))) return false;
+  if (c.repeat !== 'monthly') return true;
+  const [y, m, d] = ymd.split('-').map(Number);
+  const [cy, cm] = created.split('-').map(Number);
+  const k = (y * 12 + m) - (cy * 12 + cm);
+  if (k < 0 || k % (c.every_months || 1) !== 0) return false;
+  if (ticks.some((t) => t.chore_id === c.id && t.on_date === ymd.slice(0, 8) + '01' && t.done)) return false;
+  const dim = new Date(Date.UTC(y, m, 0)).getUTCDate();
+  if (c.month_week === 0) return dim - d < 7;
+  return c.month_week === 5 ? d + 7 > dim : Math.ceil(d / 7) === c.month_week;
+}
 function listTitles(titles: string[]): string {
   if (titles.length <= 3) return titles.join(', ');
   return `${titles.slice(0, 3).join(', ')} and ${titles.length - 3} more`;
@@ -222,18 +241,23 @@ Deno.serve(async (req) => {
       .eq('id', h.id).or(`last_summary_on.is.null,last_summary_on.lt.${now.date}`).select('id');
     if (!won?.length) return;                                                 // another run already sent it
 
-    const [{ data: members }, { data: tasks }, { data: chores }] = await Promise.all([
+    const [{ data: members }, { data: tasks }, { data: chores }, { data: choreTicks }] = await Promise.all([
       db.from('members').select('id, display_name').eq('household_id', h.id).not('user_id', 'is', null),
       db.from('tasks').select('title, assignee_id, due_on').eq('household_id', h.id).eq('status', 'open')
         .or(`due_on.is.null,due_on.eq.${now.date}`),
-      // today's repeating chores (days: 1 = Monday ... 7 = Sunday, in the household's time zone)
-      db.from('chores').select('title, member_id, due_time').eq('household_id', h.id).contains('days', [isoWeekday(now.date)]),
+      // the household's chores and this month's ticks (days: 1 = Monday ... 7 = Sunday, household time zone)
+      db.from('chores').select('id, title, member_id, due_time, days, repeat, month_week, every_months, created_at').eq('household_id', h.id),
+      db.from('chore_done').select('chore_id, on_date, done, claimed_by').eq('household_id', h.id).in('on_date', [now.date.slice(0, 8) + '01', now.date]),
     ]);
-    const grabs = (tasks ?? []).filter((t) => !t.assignee_id).length;
+    const ticks = (choreTicks ?? []) as Tick[];
+    const today = ((chores ?? []) as Chore[]).filter((c) => choreDueToday(c, now.date, ticks))
+      .sort((a, b) => (a.due_time ?? '99').localeCompare(b.due_time ?? '99'));
+    const tickFor = (c: Chore) => ticks.find((t) => t.chore_id === c.id && t.on_date === (c.repeat === 'monthly' ? now.date.slice(0, 8) + '01' : now.date));
+    const grabs = (tasks ?? []).filter((t) => !t.assignee_id).length +
+      today.filter((c) => !c.member_id && !tickFor(c)?.claimed_by && !tickFor(c)?.done).length;
     for (const m of members ?? []) {
       const mine = (tasks ?? []).filter((t) => t.assignee_id === m.id).map((t) => t.title)
-        .concat((chores ?? []).filter((c) => c.member_id === m.id)
-          .sort((a, b) => (a.due_time ?? '99').localeCompare(b.due_time ?? '99')).map((c) => c.title));
+        .concat(today.filter((c) => c.member_id === m.id || (!c.member_id && tickFor(c)?.claimed_by === m.id)).map((c) => c.title));
       if (!mine.length && !grabs) continue;                                   // nothing to say: stay quiet
       const parts = [];
       if (mine.length) parts.push(`Today: ${listTitles(mine)}`);

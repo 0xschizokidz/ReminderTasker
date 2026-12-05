@@ -8,8 +8,8 @@ Built family-first. Success means less reminding each other, fewer forgotten tas
 
 - **Today**: everyone's tasks for the day, a progress ring and a streak. Unassigned tasks are "up for grabs" and anyone can claim them. Overdue tasks sit quietly under "Earlier", with no red alarms.
 - **Upcoming**: dated items grouped by week and month, with a reminder at the time or 1 hour, 1 day or 1 week before.
-- **Chores**: parents set repeating chores on chosen weekdays, and each kid gets a Monday-to-Sunday timetable to tick off. A missed day never blocks the next one. "Perfect days" counts days with every chore done.
-- **Shopping**: a live list that syncs between phones within seconds and keeps working offline. Changes sync when the signal comes back.
+- **Chores**: parents set weekly chores on chosen days, or monthly ones (say, the first Saturday, or any day every 3 months). Each kid gets a Monday-to-Sunday timetable plus a "This month" list. Chores for "Anyone" are up for grabs. A missed day never blocks the next one, and "Perfect days" counts days with every chore done.
+- **Shopping**: one big card per shop (Watsons, MR DIY, the supermarket...) with its items inside, and one tap to tick off a whole shop. The list syncs between phones within seconds and keeps working offline.
 - **Notifications**: only two kinds, a morning summary and reminders at a set time. No nagging, no overdue alerts.
 - **Family**: parents add people and hand out one-time join codes. Kids don't need an email address.
 - **Themes**: each person picks their own look on their own phone: Sunny, Midnight, Rose, Pixel or Kawaii.
@@ -35,7 +35,7 @@ web/                      the app (upload this folder as-is)
   config.js               public settings only (project URL, publishable key, VAPID public key)
 supabase/
   schema.sql              tables, triggers, functions, row-level security
-  update-01..03.sql       catch-up scripts for projects set up with an older schema
+  update-01..05.sql       catch-up scripts for projects set up with an older schema
   cron.sql                runs the reminder function every minute
   functions/send-reminders/index.ts
 tests/                    database security tests, browser test with a mock backend, push encryption tests

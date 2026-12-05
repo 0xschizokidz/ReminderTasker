@@ -185,6 +185,39 @@ button.pill { cursor: pointer; min-height: 40px; }
 .logo { width: 96px; height: 96px; margin: 24px auto 0; display: block; }
 .hint { margin: -6px 0 0; }
 
+/* Shopping: one big card per shop, items as small rows */
+.shopcard { background: var(--surface); border: var(--bw) solid var(--line); border-radius: var(--r-card); box-shadow: var(--card-shadow); padding: 12px 12px 4px; }
+.shopcard.any { background: var(--calm-bg); border-style: dashed; box-shadow: none; }
+.shophead { display: flex; align-items: center; gap: 12px; padding-bottom: 8px; border-bottom: 1.5px dashed var(--dot); }
+.sinfo { flex: 1; min-width: 0; }
+.sinfo .small { margin: 2px 0 6px; }
+.sname { font-family: var(--font-head); font-size: 22px; font-weight: var(--w-head); line-height: 1.15; overflow-wrap: anywhere; }
+.bar-track.thin { height: 10px; }
+.bigtick { width: 52px; height: 52px; flex: none; padding: 0; border: calc(var(--bw) + 1px) solid var(--line); border-radius: var(--r-chk); background: var(--surface); color: var(--ink); font-size: 22px; font-weight: 700; cursor: pointer; }
+.bigtick.on { background: var(--success); border-color: var(--success); color: var(--on-success); }
+.irows { padding: 2px 0; }
+.irow { display: flex; align-items: center; min-height: 44px; }
+.itick { width: 44px; height: 44px; flex: none; display: flex; align-items: center; justify-content: center; padding: 0; background: none; border: 0; cursor: pointer; }
+.itick span { width: 24px; height: 24px; display: flex; align-items: center; justify-content: center; border: var(--bw) solid var(--line); border-radius: var(--r-chk); background: var(--surface); color: var(--ink); font-size: 13px; font-weight: 700; }
+.itick.on span { background: var(--success); border-color: var(--success); color: var(--on-success); }
+.ibody { flex: 1; min-width: 0; padding: 8px 0; cursor: pointer; }
+.inm { font-size: 16px; font-weight: 500; overflow-wrap: anywhere; }
+.iq { font-size: 13px; color: var(--muted); }
+.irow.done .inm { text-decoration: line-through; color: var(--muted); }
+.cardfoot { display: flex; justify-content: space-between; gap: 8px; border-top: 1.5px dashed var(--dot); }
+.addto { min-height: 44px; padding: 8px 2px; background: none; border: 0; color: var(--muted); font-weight: 600; text-align: left; cursor: pointer; }
+.shopcard.slim { display: flex; align-items: center; gap: 10px; min-height: 60px; padding: 8px 10px; box-shadow: none; }
+.shopcard.slim .sname { flex: 1; font-size: 18px; }
+.shopcard.slim.done { background: var(--done-bg); }
+.shopcard.slim .bigtick { width: 44px; height: 44px; font-size: 18px; }
+.small-btn { min-height: 44px; padding: 0 12px; font-size: 14px; }
+.shopto { flex: none; margin-left: -8px; }
+.shopto select { max-width: 120px; min-height: 40px; padding: 6px 8px; border: var(--bw) solid var(--line); border-radius: 999px; background: var(--grab-bg); color: var(--ink); font-size: 13px; font-weight: 600; }
+.pills.wrap { flex-wrap: wrap; overflow: visible; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+.repeat-sum { margin: 0; padding: 8px 12px; border: 1.5px dashed var(--line); border-radius: min(var(--r-btn), 14px); background: var(--surface); font-weight: 600; }
+
 /* Theme picker (Family tab) */
 .themes { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 10px; }
 .theme-opt { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 10px 6px; min-height: 44px; background: var(--surface); color: var(--ink); border: var(--bw) solid var(--line); border-radius: min(var(--r-btn), 16px); cursor: pointer; font-weight: 600; font-size: 14px; }

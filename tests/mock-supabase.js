@@ -3,7 +3,7 @@
   var KEY = 'mockdb';
   function load() {
     var db = JSON.parse(localStorage.getItem(KEY) || '{"households":[],"members":[],"tasks":[],"shopping_items":[],"push_subscriptions":[],"invites":[],"users":[]}');
-    db.chores = db.chores || []; db.chore_done = db.chore_done || [];
+    db.chores = db.chores || []; db.chore_done = db.chore_done || []; db.shops = db.shops || [];
     return db;
   }
   function save(db) { localStorage.setItem(KEY, JSON.stringify(db)); }
@@ -40,7 +40,7 @@
       var now = new Date().toISOString();
       if (self.op === 'select') {
         out = arr.filter(match);
-        if (['members', 'tasks', 'shopping_items', 'households', 'chores', 'chore_done'].indexOf(self.t) >= 0) {
+        if (['members', 'tasks', 'shopping_items', 'households', 'chores', 'chore_done', 'shops'].indexOf(self.t) >= 0) {
           var u = sessUser();
           var mine = db.members.filter(function (m) { return u && m.user_id === u.id; }).map(function (m) { return m.household_id; });
           out = out.filter(function (r) { return mine.indexOf(r.household_id || r.id) >= 0; });
@@ -52,8 +52,8 @@
           if (self.t === 'chore_done' && arr.some(function (y) { return y.chore_id === x.chore_id && y.on_date === x.on_date; })) return null;
           var me = myMember(db, x.household_id);
           if (self.t === 'tasks') { x.created_by = me && me.id; x.status = x.status || 'open'; }
-          if (self.t === 'shopping_items' || self.t === 'chores') x.created_by = me && me.id;
-          if (self.t === 'chore_done') { x.done = x.done !== false; x.done_by = me && me.id; x.done_at = now; }
+          if (self.t === 'shopping_items' || self.t === 'chores' || self.t === 'shops') x.created_by = me && me.id;
+          if (self.t === 'chore_done') { x.done = x.done !== false; x.done_by = x.done ? me && me.id : null; x.done_at = x.done ? now : null; if (x.claimed_by) x.claimed_by = me && me.id; }
           if (self.t === 'members') { x.user_id = null; x.avatar_color = x.avatar_color || '#B9A8FF'; }
           arr.push(x); return x;
         });
@@ -66,12 +66,17 @@
           if (self.t === 'tasks' && self.patch.status && self.patch.status !== r.status) { r.done_at = self.patch.status === 'done' ? now : null; r.done_by = self.patch.status === 'done' ? me && me.id : null; }
           if (self.t === 'shopping_items' && 'checked' in self.patch && self.patch.checked !== r.checked) { r.checked_by = self.patch.checked ? me && me.id : null; }
           if (self.t === 'chore_done' && 'done' in self.patch && self.patch.done !== r.done) { r.done_by = self.patch.done ? me && me.id : null; r.done_at = self.patch.done ? now : null; }
+          if (self.t === 'chore_done' && self.patch.claimed_by) self.patch.claimed_by = me && me.id;
           Object.assign(r, self.patch); r.updated_at = now; return r;
         });
         save(db); out.forEach(function (x) { emit(self.t, { eventType: 'UPDATE', new: x, old: { id: x.id } }); });
       } else {
         out = arr.filter(match);
         db[self.t] = arr.filter(function (r) { return !match(r); });
+        if (self.t === 'shops') {                  // like the real foreign key: items move to "any shop"
+          var gone = out.map(function (x) { return x.id; });
+          db.shopping_items.forEach(function (it) { if (gone.indexOf(it.shop_id) >= 0) { it.shop_id = null; emit('shopping_items', { eventType: 'UPDATE', new: it, old: { id: it.id } }); } });
+        }
         save(db); out.forEach(function (x) { emit(self.t, { eventType: 'DELETE', new: {}, old: { id: x.id } }); });
       }
       if (self.op !== 'select' && !self.ret) return { data: null, error: null };
