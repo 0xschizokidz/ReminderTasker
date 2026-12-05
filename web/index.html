@@ -14,8 +14,12 @@
 <meta name="theme-color" content="#FFF6E5">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Fredoka:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Fredoka:wght@400;500;600;700&family=Pixelify+Sans:wght@600&family=Playfair+Display:ital,wght@0,700;1,700&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="styles.css">
+<script>
+/* Apply this phone's theme before the page draws, so it doesn't flash the default colours. */
+(function () { try { var t = JSON.parse(localStorage.getItem('fam.theme') || '"sunny"'); if (/^[a-z]+$/.test(t)) document.documentElement.setAttribute('data-theme', t); } catch (e) {} })();
+</script>
 </head>
 <body>
 <div id="app"><div class="screen"><p class="muted center">Loading…</p></div></div>

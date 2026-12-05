@@ -139,6 +139,10 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
   const kidId = db3.members.find(m => m.display_name === 'Khayla').id;
   console.log('tick saved by kid:', db3.chore_done.length === 1 && db3.chore_done[0].done_by === kidId);
   await p.screenshot({ path: 'shot-8-chores-kid.png', fullPage: true });
+  // Themes: a kid picks their own; it applies at once and only on this phone
+  await p.click('button[data-tab=family]'); await sleep(200);
+  await p.click('button[data-act=theme][data-v=kawaii]'); await sleep(200);
+  console.log('kid theme:', await p.evaluate(() => document.documentElement.dataset.theme), '| picker shows', (await p.$$('button[data-act=theme]')).length, 'themes');
   console.log('ERRORS:', errs);
   await b.close();
 })().catch(e => { console.error('TEST FAILED', e); process.exit(1); });

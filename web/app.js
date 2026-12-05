@@ -6,8 +6,24 @@
 
   var CFG = window.APP_CONFIG || {};
   var APP_NAME = CFG.APP_NAME || 'Family';
-  var VERSION = 'mvp-4';
+  var VERSION = 'mvp-5';
   var COLORS = ['#B9A8FF', '#FF8A7A', '#3DCBA8', '#FFC93C', '#7FC8F8', '#F7A8D8', '#A8E06C', '#FFB36B'];
+  // Looks each person can pick for their own phone (styles.css has the details).
+  // mini = colours for the little preview; bar = the phone's status bar colour.
+  var THEMES = [
+    { id: 'sunny', name: 'Sunny', bar: '#FFF6E5', mini: ['#FFF6E5', '#FFC93C', '#7B5CF0', '#2B2140'] },
+    { id: 'midnight', name: 'Midnight', bar: '#0E0F12', mini: ['#0E0F12', '#2C3038', '#34D399', '#ECEDEF'] },
+    { id: 'rose', name: 'Rose', bar: '#FFF5F7', mini: ['#FFF5F7', '#F2B8C8', '#9C5A52', '#4A2432'] },
+    { id: 'pixel', name: 'Pixel', bar: '#CDEBFA', mini: ['#CDEBFA', '#6CC24A', '#6B4426', '#1B1B1B'] },
+    { id: 'kawaii', name: 'Kawaii', bar: '#FFF0F6', mini: ['#FFF0F6', '#FFB8D6', '#DCC6FF', '#A8E6CF'] }
+  ];
+  function applyTheme(id) {
+    var t = THEMES.filter(function (x) { return x.id === id; })[0] || THEMES[0];
+    document.documentElement.setAttribute('data-theme', t.id);
+    var meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', t.bar);
+    return t.id;
+  }
 
   if (!window.supabase || !/^https:\/\//.test(CFG.SUPABASE_URL || '') || /CHANGE-ME/.test(CFG.SUPABASE_URL + CFG.SUPABASE_ANON_KEY)) {
     document.getElementById('app').innerHTML = '<div class="screen"><h1>Almost there</h1><p>Open <b>config.js</b> and fill in your Supabase project URL and public key, then upload the folder again.</p>' +
@@ -356,15 +372,15 @@
 
   // ---------- views ----------
   function starSvg() {
-    return '<svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l3 6.5 7 .9-5.2 4.8 1.4 7L12 17.8 5.8 21.2l1.4-7L2 9.4l7-.9z" fill="#2B2140"/></svg>';
+    return '<svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l3 6.5 7 .9-5.2 4.8 1.4 7L12 17.8 5.8 21.2l1.4-7L2 9.4l7-.9z"/></svg>';
   }
   function ring(done, total) {
     var r = 26, c = 2 * Math.PI * r, f = total ? done / total : 0;
     return '<svg class="ring" width="64" height="64" viewBox="0 0 64 64" aria-label="' + done + ' of ' + total + ' done">' +
-      '<circle cx="32" cy="32" r="' + r + '" fill="none" stroke="rgba(255,255,255,.3)" stroke-width="8"/>' +
-      (f > 0 ? '<circle cx="32" cy="32" r="' + r + '" fill="none" stroke="#FFC93C" stroke-width="8" stroke-linecap="round" stroke-dasharray="' +
+      '<circle class="track" cx="32" cy="32" r="' + r + '" fill="none" stroke-width="8"/>' +
+      (f > 0 ? '<circle class="fill" cx="32" cy="32" r="' + r + '" fill="none" stroke-width="8" stroke-linecap="round" stroke-dasharray="' +
         (c * f).toFixed(1) + ' ' + c.toFixed(1) + '" transform="rotate(-90 32 32)"/>' : '') +
-      '<text x="32" y="38" text-anchor="middle" font-size="17" font-weight="700" fill="#fff" font-family="Fredoka, sans-serif">' + done + '/' + total + '</text></svg>';
+      '<text x="32" y="38" text-anchor="middle" font-size="17" font-weight="700">' + done + '/' + total + '</text></svg>';
   }
   function avatar(m) {
     if (!m) return '<div class="av anyone" aria-hidden="true">?</div>';
@@ -636,6 +652,12 @@
         '<button class="btn">Save</button></form></div>';
     }
 
+    h += '<h2>Your theme</h2><div class="card block stack"><div class="themes" role="radiogroup" aria-label="Theme">' + THEMES.map(function (t) {
+      var on = S.theme === t.id;
+      return '<button class="theme-opt' + (on ? ' sel' : '') + '" data-act="theme" data-v="' + t.id + '" role="radio" aria-checked="' + on + '">' +
+        '<span class="mini" aria-hidden="true">' + t.mini.map(function (c) { return '<i style="background:' + c + '"></i>'; }).join('') + '</span>' + t.name + '</button>';
+    }).join('') + '</div><p class="muted small" style="margin:0">Only changes this phone. Everyone can pick their own.</p></div>';
+
     h += '<h2>This phone</h2><div class="card block stack">' + notifBlock() +
       '<button class="btn white" data-act="sign-out">Sign out</button></div>' +
       '<p class="muted small center">' + esc(APP_NAME) + ' · ' + VERSION + '</p>';
@@ -899,6 +921,7 @@
   function busy(on) { S.busy = on; render(); }
 
   var actions = {
+    'theme': function (el) { S.theme = applyTheme(el.getAttribute('data-v')); LS.set('theme', S.theme); render(); },
     'tab': function (el) { S.tab = el.getAttribute('data-tab'); LS.set('tab', S.tab); S.sheet = null; render(); window.scrollTo(0, 0); if (S.tab === 'family') checkPush(); },
     'toggle-task': function (el) {
       var id = el.getAttribute('data-id');
@@ -1186,6 +1209,7 @@
     navigator.serviceWorker.register('sw.js').catch(function () { /* offline cache unavailable */ });
   }
   S.pushState = LS.get('push', 'unknown');
+  S.theme = applyTheme(LS.get('theme', 'sunny'));
 
   var started = false;
   sb.auth.onAuthStateChange(function (event, session) {

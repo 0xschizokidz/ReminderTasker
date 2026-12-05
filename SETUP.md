@@ -99,6 +99,7 @@ About a minute later, run `select status_code, content from net._http_response o
 | 13 | As a parent, **Chores** tab: pick a kid, tap **+ Add a chore**, choose some days, Add | It shows in the kid's weekly timetable on the right days, on every phone |
 | 14 | On the kid's phone, tick today's chore on **Today** (or in the timetable) | It turns green on every phone. The kid can't add or change chores, or tick someone else's |
 | 15 | Set the morning summary a few minutes ahead on a day the kid has chores | The kid's summary lists today's chores |
+| 16 | **Family → Your theme**: pick a different theme on two phones | Each phone keeps its own look, also after closing and reopening the app |
 
 ## What I chose as defaults (tell me if you'd like them changed)
 - **Overdue tasks** sit under a collapsed **"Earlier"** link, in plain styling (FR-5).
@@ -107,6 +108,7 @@ About a minute later, run `select status_code, content from net._http_response o
 - When you add a time to a task that had no time and no reminder, **Remind me** switches to "At the time" (as before), unless you've already picked something.
 - **Streak** means days in a row on which the family finished at least one task.
 - **Stars** are not shown yet. You chose to start chores without them; the star values (FR-23) can be decided once you've seen the kids use it.
+- **Themes** (added at your request): Sunny (default), Midnight (black, clean), Rose (blush pink), Pixel (blocky game style) and Kawaii (pastel and cute). Each person picks one under **Family → Your theme**; it only changes that phone. Pixel and Kawaii are original designs in those styles, not copies of any game's or brand's characters or look.
 - **Bottom nav** shows Today, Chores, Upcoming, Shopping and Family. The shopping count is a small badge so five tabs fit.
 - **Chores** (added at your request): a parent sets a chore once with its weekdays (Every day / Weekdays / Weekends shortcuts) and an optional time. Each kid sees a Monday-to-Sunday timetable and can step back or forward a week.
   - Only parents add, change or delete chores. A kid can tick only their own; a parent can tick for anyone. Ticks for past days still count, so a forgotten tick can be caught up later.
