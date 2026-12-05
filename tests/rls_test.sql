@@ -104,6 +104,46 @@ select public.redeem_invite(:'kidcode3');
 reset role;
 select public.assert((select count(*) from push_subscriptions where member_id=:'kid')=1,'same device keeps sub');
 
+-- Kids' chores: Mum sets repeating chores; the kid ticks her own only
+select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-00000000000a',false), set_config('request.jwt.claims','{"is_anonymous":false}',false);
+set role authenticated;
+insert into chores(household_id,member_id,title,days) values (:'hh',:'kid','Make bed','{1,2,3,4,5,6,7}') returning id as c1 \gset
+insert into chores(household_id,member_id,title,days,due_time) values (:'hh',:'mum','Bins out','{1,4}','19:00') returning id as c2 \gset
+select public.assert((select created_by from chores where id=:'c1') = :'mum'::uuid,'chore created_by stamped');
+select public.expect_error(format($$insert into chores(household_id,member_id,title,days) values (%L,%L,'x','{8}')$$, :'hh', :'kid'),'day must be 1-7');
+select public.expect_error(format($$insert into chores(household_id,member_id,title,days) values (%L,%L,'x','{}')$$, :'hh', :'kid'),'needs at least one day');
+reset role;
+select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-0000000000c2',false), set_config('request.jwt.claims','{"is_anonymous":true}',false);
+set role authenticated;
+select public.assert((select count(*) from chores)=2,'kid sees household chores');
+select public.expect_error(format($$insert into chores(household_id,member_id,title,days) values (%L,%L,'Skip homework','{1}')$$, :'hh', :'kid'),'kid cannot add chores');
+update chores set title='Nothing' where id=:'c1';   -- 0 rows
+insert into chore_done(household_id,chore_id,on_date,done_by) values (:'hh',:'c1',current_date,:'mum') returning id as d1 \gset
+select public.assert((select done_by from chore_done where id=:'d1') = :'kid'::uuid,'tick done_by cannot be faked');
+select public.expect_error(format($$insert into chore_done(household_id,chore_id,on_date) values (%L,%L,current_date)$$, :'hh', :'c1'),'one tick per chore per day');
+select public.expect_error(format($$insert into chore_done(household_id,chore_id,on_date) values (%L,%L,current_date)$$, :'hh', :'c2'),'kid cannot tick mums chore');
+update chore_done set done=false where id=:'d1';
+select public.assert((select done_by from chore_done where id=:'d1') is null,'untick clears done_by');
+update chore_done set done=true where id=:'d1';
+select public.expect_error(format($$update chore_done set on_date=current_date+1 where id=%L$$, :'d1'),'only done can change');
+select public.expect_error(format($$delete from chore_done where id=%L$$, :'d1'),'ticks cannot be deleted');
+reset role;
+select public.assert((select title from chores where id=:'c1')='Make bed','kid could not rename chore');
+select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-00000000000a',false), set_config('request.jwt.claims','{"is_anonymous":false}',false);
+set role authenticated;
+insert into chore_done(household_id,chore_id,on_date) values (:'hh',:'c1',current_date-1);   -- a parent can tick for a kid
+select public.assert((select count(*) from chore_done where chore_id=:'c1')=2,'parent ticked kids chore');
+update chores set days='{6,7}' where id=:'c2';
+select public.assert((select days from chores where id=:'c2')='{6,7}'::smallint[],'parent edits days');
+reset role;
+-- a stranger sees none of it and can't tick across households
+select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-0000000000ee',false);
+set role authenticated;
+select public.assert((select count(*) from chores)=0 and (select count(*) from chore_done)=0,'stranger sees no chores');
+select public.expect_error(format($$insert into chore_done(household_id,chore_id,on_date) values (%L,%L,current_date+3)$$, :'hh2', :'c1'),'tick across households');
+select public.expect_error(format($$insert into chores(household_id,member_id,title,days) values (%L,%L,'x','{1}')$$, :'hh2', :'kid'),'chore for member of other household');
+reset role;
+
 -- Dad signs in by email and joins
 select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-00000000000b',false), set_config('request.jwt.claims','{"is_anonymous":false}',false);
 set role authenticated;

@@ -120,6 +120,10 @@ function toMinutes(t: string): number {
   const [h, m] = t.split(':').map(Number);
   return h * 60 + m;
 }
+function isoWeekday(ymd: string): number {
+  const [y, m, d] = ymd.split('-').map(Number);
+  return ((new Date(Date.UTC(y, m - 1, d)).getUTCDay() + 6) % 7) + 1;   // Monday = 1 ... Sunday = 7
+}
 function listTitles(titles: string[]): string {
   if (titles.length <= 3) return titles.join(', ');
   return `${titles.slice(0, 3).join(', ')} and ${titles.length - 3} more`;
@@ -218,14 +222,18 @@ Deno.serve(async (req) => {
       .eq('id', h.id).or(`last_summary_on.is.null,last_summary_on.lt.${now.date}`).select('id');
     if (!won?.length) return;                                                 // another run already sent it
 
-    const [{ data: members }, { data: tasks }] = await Promise.all([
+    const [{ data: members }, { data: tasks }, { data: chores }] = await Promise.all([
       db.from('members').select('id, display_name').eq('household_id', h.id).not('user_id', 'is', null),
       db.from('tasks').select('title, assignee_id, due_on').eq('household_id', h.id).eq('status', 'open')
         .or(`due_on.is.null,due_on.eq.${now.date}`),
+      // today's repeating chores (days: 1 = Monday ... 7 = Sunday, in the household's time zone)
+      db.from('chores').select('title, member_id, due_time').eq('household_id', h.id).contains('days', [isoWeekday(now.date)]),
     ]);
     const grabs = (tasks ?? []).filter((t) => !t.assignee_id).length;
     for (const m of members ?? []) {
-      const mine = (tasks ?? []).filter((t) => t.assignee_id === m.id).map((t) => t.title);
+      const mine = (tasks ?? []).filter((t) => t.assignee_id === m.id).map((t) => t.title)
+        .concat((chores ?? []).filter((c) => c.member_id === m.id)
+          .sort((a, b) => (a.due_time ?? '99').localeCompare(b.due_time ?? '99')).map((c) => c.title));
       if (!mine.length && !grabs) continue;                                   // nothing to say: stay quiet
       const parts = [];
       if (mine.length) parts.push(`Today: ${listTitles(mine)}`);
