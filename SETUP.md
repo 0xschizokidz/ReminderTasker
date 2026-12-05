@@ -82,17 +82,21 @@ About a minute later, run `select status_code, content from net._http_response o
 | 4 | Tick a task, then untick it | Ring and "x/y" update. One tap each way |
 | 5 | Two phones on Shopping: add items, then tick one | The other phone updates within seconds |
 | 6 | Turn on airplane mode and tick shopping items | Banner says Offline and the ticks stay. Turn airplane mode off: they sync |
-| 7 | Open a task, set Today and a time 3 minutes away with "Send a reminder" on, then save | Notification arrives at that time, even with the app closed |
+| 7 | Open a task, set Today and a time 3 minutes away with **Remind me: At the time**, then save | Notification arrives at that time, even with the app closed |
 | 8 | Set the morning summary to a time 2 minutes away (Family tab) | Each person with tasks today gets one summary. People with nothing get none |
 | 9 | Leave a task overdue | It moves to a calm "Earlier" list. No notification, no red |
 | 10 | On a kid's phone, open Family | Kids can't add people or change settings |
+| 11 | **Upcoming** tab: tap **+ Add something coming up**, choose tomorrow, a time 1 hour and 3 minutes from now, and **Remind me: 1 hour before** | It's listed under This week (or Next week) with "🔔 1 hour before", and the notification arrives in about 3 minutes |
+| 12 | Add something for a date already this week with **1 week before** | You're told that time has passed, and no reminder is set |
 
 ## What I chose as defaults (tell me if you'd like them changed)
 - **Overdue tasks** sit under a collapsed **"Earlier"** link, in plain styling (FR-5).
-- **Coming up:** future-dated tasks are hidden behind a collapsed link so Today stays light.
+- **Upcoming tab** (added at your request): everything dated after today, grouped as This week (to Sunday), Next week, then by month. Today keeps only a small "Coming up (n) →" link to it.
+- **Remind me** choices are: no reminder, at the time, 1 hour, 1 day or 1 week before. New upcoming items start on **1 day before**. If something has no time, its reminder comes at **9:00 AM**. If the chosen time has already passed, no reminder is set and the app says so.
+- When you add a time to a task that had no time and no reminder, **Remind me** switches to "At the time" (as before), unless you've already picked something.
 - **Streak** means days in a row on which the family finished at least one task.
 - **Stars** are not shown yet; they arrive with kids' chores, once the star values are decided (FR-23).
-- **Bottom nav** shows Today, Shopping and Family. **Chores** comes back in v1.1.
+- **Bottom nav** shows Today, Upcoming, Shopping and Family. **Chores** comes back in v1.1.
 - The **"Dad is in the shop" pill** was left out. The trolley progress bar is in.
 - **Sign-in** uses an emailed code rather than a link, because links break the iPhone Home Screen app.
 - **Data model:** tasks use `due_on` (day) plus `due_time` instead of one `due_at` timestamp, so "today, no time" is clear. Multiple households are still supported.

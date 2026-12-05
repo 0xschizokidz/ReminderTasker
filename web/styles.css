@@ -90,3 +90,4 @@ button.pill { cursor: pointer; min-height: 40px; }
 .swatch { width: 40px; height: 40px; border-radius: 50%; border: 2px solid #2B2140; cursor: pointer; }
 .swatch.sel { box-shadow: 0 0 0 3px #FFF6E5, 0 0 0 5px #2B2140; }
 .logo { width: 96px; height: 96px; margin: 24px auto 0; display: block; }
+.hint { margin: -6px 0 0; }

@@ -34,12 +34,41 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
   await p.click('button[data-act=set-day]:has-text("Tomorrow")'); await p.fill('input[name=due_time]', '10:00');
   await p.screenshot({ path: 'shot-3-edit.png' });
   await p.click('form[data-form=task] button:has-text("Save")'); await sleep(300);
-  console.log('coming up:', await p.textContent('button[data-act=toggle-later]'));
+  console.log('coming up:', await p.textContent('button[data-tab=upcoming].link'));
   await sleep(500);
   const db = await p.evaluate(() => JSON.parse(localStorage.getItem('mockdb')));
   const pl = db.tasks.find(t => t.title === 'Call the plumber');
   console.log('server plumber:', pl.due_on, pl.due_time, pl.remind_at ? 'remind set' : 'no remind');
   await p.screenshot({ path: 'shot-1-today.png' });
+
+  // Upcoming tab: list, add with "1 day before", and a reminder time that has already passed
+  await p.click('button[data-tab=upcoming].link'); await sleep(200);
+  console.log('upcoming groups:', await p.$$eval('h2', e => e.map(x => x.textContent)));
+  console.log('upcoming plumber meta:', await p.textContent('.card:has-text("Call the plumber") .m'));
+  await p.click('button[data-act=new-task]'); await sleep(200);
+  console.log('new form default remind:', await p.inputValue('form[data-form=new-task] select[name=remind]'));
+  await p.fill('form[data-form=new-task] input[name=title]', 'Dentist for Khayla');
+  await p.click('form[data-form=new-task] button[data-act=set-day]:has-text("In a week")');
+  await p.fill('form[data-form=new-task] input[name=due_time]', '15:30');
+  await p.screenshot({ path: 'shot-5-new-upcoming.png' });
+  await p.click('form[data-form=new-task] button:has-text("Add")'); await sleep(300);
+  console.log('toast:', await p.textContent('#toast'));
+  await p.click('button[data-act=new-task]'); await sleep(200);
+  await p.fill('form[data-form=new-task] input[name=title]', 'Return library books');
+  await p.selectOption('form[data-form=new-task] select[name=remind]', '10080');
+  await p.click('form[data-form=new-task] button:has-text("Add")'); await sleep(300);
+  console.log('past toast:', await p.textContent('#toast'));
+  await sleep(400);
+  const db2 = await p.evaluate(() => JSON.parse(localStorage.getItem('mockdb')));
+  const den = db2.tasks.find(t => t.title === 'Dentist for Khayla');
+  const lib = db2.tasks.find(t => t.title === 'Return library books');
+  const want = new Date(new Date(den.due_on + 'T15:30') - 864e5).toISOString();
+  console.log('dentist remind 1 day before:', den.remind_at === want, '| library remind:', lib.remind_at);
+  console.log('upcoming cards:', await p.$$eval('.card .t', e => e.map(x => x.textContent)));
+  await p.click('.card:has-text("Call the plumber") .body'); await sleep(200);
+  console.log('edit plumber remind choice:', await p.inputValue('form[data-form=task] select[name=remind]'));
+  await p.click('.sheet button:has-text("Close")');
+  await p.screenshot({ path: 'shot-6-upcoming.png', fullPage: true });
 
   // second phone (same account) for live updates
   const p2 = await ctx.newPage(); p2.on('pageerror', e => errs.push('p2 ' + e.message));

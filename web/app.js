@@ -6,7 +6,7 @@
 
   var CFG = window.APP_CONFIG || {};
   var APP_NAME = CFG.APP_NAME || 'Family';
-  var VERSION = 'mvp-2';
+  var VERSION = 'mvp-3';
   var COLORS = ['#B9A8FF', '#FF8A7A', '#3DCBA8', '#FFC93C', '#7FC8F8', '#F7A8D8', '#A8E06C', '#FFB36B'];
 
   if (!window.supabase || !/^https:\/\//.test(CFG.SUPABASE_URL || '') || /CHANGE-ME/.test(CFG.SUPABASE_URL + CFG.SUPABASE_ANON_KEY)) {
@@ -55,6 +55,44 @@
     var p = ymd.split('-'); var d = new Date(+p[0], +p[1] - 1, +p[2]);
     return d.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
   }
+  function fmtMonth(ymd) {
+    var p = ymd.split('-'); var d = new Date(+p[0], +p[1] - 1, 1);
+    return d.toLocaleDateString('en-GB', p[0] === todayStr().slice(0, 4) ? { month: 'long' } : { month: 'long', year: 'numeric' });
+  }
+
+  // ---------- reminders: "remind me" choices, stored only as remind_at ----------
+  // Value = minutes before the task's time. Tasks with no time use 9:00 AM on the day.
+  var REMIND_OPTS = [['none', 'No reminder'], ['0', 'At the time'], ['60', '1 hour before'], ['1440', '1 day before'], ['10080', '1 week before']];
+  var REMIND_TIME_IF_NONE = '09:00';
+  function remindBase(dueOn, time) { return new Date((dueOn || todayStr()) + 'T' + (time || REMIND_TIME_IF_NONE).slice(0, 5)); }
+  function remindChoice(x) {
+    if (!x.remind_at) return 'none';
+    var diff = String(Math.round((remindBase(x.due_on, x.due_time) - new Date(x.remind_at)) / 60000));
+    for (var i = 0; i < REMIND_OPTS.length; i++) if (REMIND_OPTS[i][0] === diff) return diff;
+    return 'keep';                                  // a time the app didn't make: leave it alone
+  }
+  function remindLabel(x) {
+    var c = remindChoice(x);
+    for (var i = 1; i < REMIND_OPTS.length; i++) if (REMIND_OPTS[i][0] === c) return REMIND_OPTS[i][1].toLowerCase();
+    return 'reminder set';
+  }
+  // Turns the chosen option into a remind_at value. Returns undefined if the time has already passed.
+  function remindAtFor(choice, dueOn, time, old) {
+    if (choice === 'none') return null;
+    if (choice === 'keep') return old || null;
+    var at = new Date(remindBase(dueOn, time).getTime() - Number(choice) * 60000);
+    if (old && new Date(old).getTime() === at.getTime()) return old;  // unchanged
+    if (at.getTime() < Date.now() - 60000) return undefined;
+    return at.toISOString();
+  }
+  function reminderField(choice, auto) {
+    var opts = REMIND_OPTS.slice();
+    if (choice === 'keep') opts.push(['keep', 'Keep the current reminder']);
+    return '<label class="field">Remind me<select name="remind"' + (auto ? ' data-auto="1"' : '') + '>' + opts.map(function (o) {
+      return '<option value="' + o[0] + '"' + (o[0] === choice ? ' selected' : '') + '>' + o[1] + '</option>';
+    }).join('') + '</select></label><p class="muted small hint">No time set? The reminder comes at 9:00 AM.</p>';
+  }
+
   function initial(name) { return esc((name || '?').trim().charAt(0).toUpperCase()); }
   function isNetErr(err) {
     return !navigator.onLine || (err && !err.code && /fetch|network|load failed|timed out/i.test(err.message || ''));
@@ -70,7 +108,7 @@
     tab: LS.get('tab', 'today'),
     hh: null, me: null, members: [], tasks: [], items: [],
     forWho: null,              // quick-add assignee (null = anyone)
-    showEarlier: false, showLater: false,
+    showEarlier: false,
     sheet: null,
     outbox: LS.get('outbox', []),
     online: navigator.onLine,
@@ -311,7 +349,8 @@
     return '<div class="av" style="background:' + esc(m.avatar_color) + '" aria-hidden="true">' + initial(m.display_name) + '</div>';
   }
 
-  function taskMeta(x) {
+  // detail = true on the Upcoming tab: also say when the reminder comes
+  function taskMeta(x, detail) {
     var bits = [];
     if (x.status === 'done') {
       var by = memberById(x.done_by);
@@ -320,17 +359,21 @@
       var who = memberById(x.assignee_id);
       if (who) bits.push(esc(who.display_name));
       if (x.due_on && x.due_on !== todayStr()) bits.push(fmtDay(x.due_on));
-      if (x.due_time) bits.push(fmtTime(x.due_time) + (x.remind_at ? ' 🔔' : ''));
+      if (detail) {
+        if (x.due_time) bits.push(fmtTime(x.due_time));
+        if (x.remind_at) bits.push('🔔 ' + remindLabel(x));
+      } else if (x.due_time) bits.push(fmtTime(x.due_time) + (x.remind_at ? ' 🔔' : ''));
+      else if (x.remind_at) bits.push('🔔');
     }
     return bits.join(' · ');
   }
 
-  function taskCard(x, calm) {
+  function taskCard(x, calm, detail) {
     var done = x.status === 'done';
     return '<div class="card' + (done ? ' done' : '') + (calm ? ' calm' : '') + '">' +
       avatar(memberById(x.assignee_id)) +
       '<div class="body" data-act="edit-task" data-id="' + x.id + '"><div class="t">' + esc(x.title) + '</div>' +
-      '<div class="m">' + (taskMeta(x) || '&nbsp;') + '</div></div>' +
+      '<div class="m">' + (taskMeta(x, detail) || '&nbsp;') + '</div></div>' +
       '<button class="chk' + (done ? ' on' : '') + '" data-act="toggle-task" data-id="' + x.id + '" aria-label="' + (done ? 'Mark not done' : 'Mark done') + '">' + (done ? '&#10003;' : '') + '</button></div>';
   }
   function grabCard(x) {
@@ -367,10 +410,40 @@
       if (S.showEarlier) h += '<div class="stack">' + m.earlier.map(function (x) { return taskCard(x, true); }).join('') + '</div>';
     }
     if (m.later.length) {
-      h += '<button class="link" data-act="toggle-later">Coming up (' + m.later.length + ') ' + (S.showLater ? '▴' : '▾') + '</button>';
-      if (S.showLater) h += '<div class="stack">' + m.later.map(function (x) { return taskCard(x, true); }).join('') + '</div>';
+      h += '<button class="link" data-act="tab" data-tab="upcoming">Coming up (' + m.later.length + ') →</button>';
     }
     return h;
+  }
+
+  // ---------- Upcoming: everything dated after today ----------
+  function upcomingGroups() {
+    var t = todayStr();
+    var endThis = addDays(t, 6 - (new Date().getDay() + 6) % 7);   // weeks run Monday to Sunday
+    var endNext = addDays(endThis, 7);
+    var groups = [], byKey = {};
+    S.tasks.filter(function (x) { return x.due_on && x.due_on > t; }).sort(function (a, b) {
+      return a.due_on.localeCompare(b.due_on) || (a.due_time || '99').localeCompare(b.due_time || '99') || a.created_at.localeCompare(b.created_at);
+    }).forEach(function (x) {
+      var key = x.due_on <= endThis ? 'This week' : x.due_on <= endNext ? 'Next week' : fmtMonth(x.due_on);
+      if (!byKey[key]) { byKey[key] = []; groups.push({ name: key, items: byKey[key] }); }
+      byKey[key].push(x);
+    });
+    return groups;
+  }
+
+  function viewUpcoming() {
+    var groups = upcomingGroups();
+    var h = '<div class="head"><h1>Upcoming</h1></div>';
+    if (!groups.length) {
+      return h + '<div class="empty">Nothing coming up yet. Add appointments, school dates or anything else with a date, and get a reminder before it.</div>';
+    }
+    groups.forEach(function (g) {
+      h += '<h2>' + esc(g.name) + '</h2><div class="stack">' + g.items.map(function (x) { return taskCard(x, false, true); }).join('') + '</div>';
+    });
+    return h;
+  }
+  function dockUpcoming() {
+    return '<button class="btn wide" data-act="new-task">+ Add something coming up</button>';
   }
 
   function dockToday() {
@@ -528,11 +601,25 @@
         '<button type="button" class="pill white" data-act="set-day" data-v="' + addDays(todayStr(), 1) + '">Tomorrow</button>' +
         '<button type="button" class="pill white" data-act="set-day" data-v="">Any day</button></div>' +
         '<label class="field">Time (optional)<input type="time" name="due_time" value="' + esc((x.due_time || '').slice(0, 5)) + '"></label>' +
-        '<label class="check-row"><input type="checkbox" name="remind"' + (x.remind_at || !x.due_time ? ' checked' : '') + '> Send a reminder at that time</label>' +
+        // a task with no time and no reminder gets "At the time" as soon as a time is typed (see the input listener)
+        reminderField(remindChoice(x), !x.remind_at && !x.due_time) +
         '<label class="field">Notes<textarea name="notes" rows="2" maxlength="1000">' + esc(x.notes || '') + '</textarea></label>' +
         '<button class="btn">Save</button></form>' +
         '<div class="row"><button class="btn white" data-act="toggle-task" data-id="' + x.id + '" data-close="1">' + (x.status === 'done' ? 'Not done yet' : 'Mark done') + '</button>' +
         (canDelete ? '<button class="btn danger" data-act="delete-task" data-id="' + x.id + '">Delete</button>' : '') + '</div>';
+    } else if (s.type === 'new-task') {
+      var tmrw = addDays(todayStr(), 1);
+      inner = '<h3>Add something coming up</h3><form class="stack" data-form="new-task" autocomplete="off">' +
+        '<label class="field">What<input name="title" maxlength="120" required placeholder="e.g. Dentist for Khayla"></label>' +
+        '<label class="field">Who<select name="assignee"><option value="">Anyone (up for grabs)</option>' +
+        S.members.map(function (m) { return '<option value="' + m.id + '">' + esc(m.display_name) + '</option>'; }).join('') + '</select></label>' +
+        '<label class="field">Day<input type="date" id="due-date" name="due_on" required min="' + todayStr() + '" value="' + tmrw + '"></label>' +
+        '<div class="pills"><button type="button" class="pill white" data-act="set-day" data-v="' + tmrw + '">Tomorrow</button>' +
+        '<button type="button" class="pill white" data-act="set-day" data-v="' + addDays(todayStr(), 7) + '">In a week</button></div>' +
+        '<label class="field">Time (optional)<input type="time" name="due_time"></label>' +
+        reminderField('1440', false) +
+        '<label class="field">Notes<textarea name="notes" rows="2" maxlength="1000"></textarea></label>' +
+        '<button class="btn">Add</button></form>';
     } else if (s.type === 'item') {
       var it = S.items.filter(function (i) { return i.id === s.id; })[0];
       if (!it) { S.sheet = null; return ''; }
@@ -591,16 +678,16 @@
     if (S.view === 'auth') html = '<div class="screen">' + viewAuth() + '</div>';
     else if (S.view === 'onboard') html = '<div class="screen">' + viewOnboard() + '</div>';
     else if (S.view === 'main' && S.hh) {
-      var body = S.tab === 'shopping' ? viewShopping() : S.tab === 'family' ? viewFamily() : viewToday();
-      var dock = S.tab === 'shopping' ? dockShopping() : S.tab === 'family' ? '' : dockToday();
+      var body = S.tab === 'shopping' ? viewShopping() : S.tab === 'family' ? viewFamily() : S.tab === 'upcoming' ? viewUpcoming() : viewToday();
+      var dock = S.tab === 'shopping' ? dockShopping() : S.tab === 'family' ? '' : S.tab === 'upcoming' ? dockUpcoming() : dockToday();
       var pending = S.outbox.length;
       var banner = !S.online ? '<div class="banner">Offline. You can still tick things off; changes will sync when you\'re back online.</div>'
         : pending ? '<div class="banner">Syncing ' + pending + ' change' + (pending > 1 ? 's' : '') + '…</div>' : '';
       html = '<div class="screen with-nav"' + (S.tab === 'family' ? ' style="padding-bottom:calc(90px + env(safe-area-inset-bottom))"' : '') + '>' + banner + body + '</div>' +
         '<div class="dock">' + (dock ? '<div class="dock-inner">' + dock + '</div>' : '') +
         '<nav class="nav"><div class="nav-inner">' +
-        ['today', 'shopping', 'family'].map(function (t) {
-          var label = t === 'today' ? 'Today' : t === 'shopping' ? 'Shopping' + (S.items.filter(function (i) { return !i.checked; }).length ? ' (' + S.items.filter(function (i) { return !i.checked; }).length + ')' : '') : 'Family';
+        ['today', 'upcoming', 'shopping', 'family'].map(function (t) {
+          var label = t === 'today' ? 'Today' : t === 'upcoming' ? 'Upcoming' : t === 'shopping' ? 'Shopping' + (S.items.filter(function (i) { return !i.checked; }).length ? ' (' + S.items.filter(function (i) { return !i.checked; }).length + ')' : '') : 'Family';
           return '<button class="' + (S.tab === t ? 'active' : '') + '" data-act="tab" data-tab="' + t + '">' + label + '</button>';
         }).join('') + '</div></nav></div>' + sheetHtml();
     } else {
@@ -682,10 +769,10 @@
       toast('It\'s yours!');
     },
     'edit-task': function (el) { S.sheet = { type: 'task', id: el.getAttribute('data-id') }; render(); },
+    'new-task': function () { S.sheet = { type: 'new-task' }; render(); var t = document.querySelector('form[data-form=new-task] input[name=title]'); if (t) t.focus(); },
     'delete-task': function (el) { S.sheet = null; queue({ table: 'tasks', kind: 'delete', id: el.getAttribute('data-id') }); toast('Deleted.'); },
     'set-day': function (el) { var d = document.getElementById('due-date'); if (d) d.value = el.getAttribute('data-v'); },
     'toggle-earlier': function () { S.showEarlier = !S.showEarlier; render(); },
-    'toggle-later': function () { S.showLater = !S.showLater; render(); },
     'for': function (el) { S.forWho = el.getAttribute('data-id') || null; render(); },
     'quick': function (el) { addTask(el.getAttribute('data-title')); toast('Added "' + el.getAttribute('data-title') + '"'); },
     'mic': function () {
@@ -763,16 +850,33 @@
     },
     'task': function (f) {
       var id = f.getAttribute('data-id');
+      var x = S.tasks.filter(function (t) { return t.id === id; })[0] || {};
       var e = f.elements;
       var dueOn = e.due_on.value || null;
       var time = e.due_time.value || null;
-      var remindAt = null;
-      if (time && e.remind.checked) remindAt = new Date((dueOn || todayStr()) + 'T' + time).toISOString();
+      var remindAt = remindAtFor(e.remind.value, dueOn, time, x.remind_at);
       S.sheet = null;
       queue({ table: 'tasks', kind: 'update', id: id, patch: {
         title: e.title.value.trim(), assignee_id: e.assignee.value || null, due_on: dueOn,
-        due_time: time, remind_at: remindAt, notes: e.notes.value.trim() || null
+        due_time: time, remind_at: remindAt || null, notes: e.notes.value.trim() || null
       } });
+      if (remindAt === undefined) toast('That reminder time has already passed, so no reminder was set.');
+    },
+    'new-task': function (f) {
+      var e = f.elements;
+      var title = e.title.value.trim();
+      var dueOn = e.due_on.value;
+      if (!title || !dueOn) return;
+      var time = e.due_time.value || null;
+      var remindAt = remindAtFor(e.remind.value, dueOn, time, null);
+      var row = {
+        id: uuid(), household_id: S.hh.id, title: title, assignee_id: e.assignee.value || null, status: 'open',
+        due_on: dueOn, due_time: time, remind_at: remindAt || null, notes: e.notes.value.trim() || null
+      };
+      S.sheet = null;
+      queue({ table: 'tasks', kind: 'insert', id: row.id, row: row });
+      toast(remindAt === undefined ? 'Added, but that reminder time has already passed, so no reminder was set.'
+        : 'Added for ' + fmtDay(dueOn) + (remindAt ? '. Reminder set.' : '.'));
     },
     'item': function (f) {
       S.sheet = null;
@@ -854,6 +958,17 @@
     var fn = actions[el.getAttribute('data-act')];
     if (fn) { if (el.tagName === 'BUTTON') ev.preventDefault(); fn(el, ev); }
   });
+  // Reminder choice in the task sheets: typing a time turns on "At the time" for a task that had
+  // neither a time nor a reminder, unless the person already picked something themselves.
+  document.addEventListener('change', function (ev) {
+    if (ev.target.matches && ev.target.matches('select[name=remind]') && S.sheet) S.sheet.remindTouched = true;
+  });
+  document.addEventListener('input', function (ev) {
+    var el = ev.target;
+    if (!el.matches || !el.matches('input[name=due_time]') || !el.value || !S.sheet || S.sheet.remindTouched) return;
+    var sel = el.form && el.form.querySelector('select[name=remind][data-auto]');
+    if (sel && sel.value === 'none') sel.value = '0';
+  });
   document.addEventListener('submit', function (ev) {
     var f = ev.target.closest('form[data-form]');
     if (!f) return;
@@ -867,7 +982,7 @@
   window.addEventListener('online', function () { S.online = true; render(); refresh(); });
   window.addEventListener('offline', function () { S.online = false; render(); });
   document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'visible') refresh(); });
-  setInterval(function () { if (S.view === 'main' && S.tab === 'today' && !S.sheet) render(); }, 60000); // new day, greeting
+  setInterval(function () { if (S.view === 'main' && (S.tab === 'today' || S.tab === 'upcoming') && !S.sheet) render(); }, 60000); // new day, greeting
 
   // ---------- start ----------
   if ('serviceWorker' in navigator) {
