@@ -24,6 +24,7 @@ You'll need about 45 minutes, a laptop with Node.js 18 or later (only for making
 | `VAPID_PRIVATE_KEY` | Edge Function secrets only | **Yes** |
 | `VAPID_SUBJECT` (`mailto:you@…`) | Edge Function secrets | No |
 | `CRON_SECRET` (any long random text) | Edge Function secrets **and** `cron.sql` (stored in Vault) | **Yes** |
+| Email (SMTP) password, e.g. a Gmail app password | Supabase **Authentication → Emails → SMTP Settings** only | **Yes** |
 
 Never put the private key, the CRON_SECRET or the Supabase `service_role` key into `web/` or into any chat.
 
@@ -35,9 +36,14 @@ Never put the private key, the CRON_SECRET or the Supabase `service_role` key in
    *Already ran an older `schema.sql`?* Don't run it again. Instead paste `supabase/update-01.sql` into a new query and click **Run**, then do the same with `supabase/update-02.sql`, then redeploy the reminder function (step 4) with the latest `index.ts`.
 
 ## 2. Sign-in settings (Authentication)
-1. **Email codes:** go to **Authentication → Emails (Templates) → Magic Link**. Add `{{ .Token }}` to the email body, for example `Your sign-in code is {{ .Token }}`. The app signs adults in with a typed code. A link would open in Safari instead of the Home Screen app on iPhone and wouldn't sign the app in.
-2. **Kids' join codes:** go to **Authentication → Sign In / Providers** and switch on **Allow anonymous sign-ins**. Kids' phones get a sign-in with no email, but they can only see anything after a parent's join code links them to their profile.
-3. Supabase's built-in email sender only allows a few emails per hour. That's fine for one family. If codes stop arriving, wait an hour, or connect your own email service later.
+1. **Your own email sender (needed, and do it first).** Supabase's built-in sender only delivers to people on your Supabase account's team, and only 2 emails an hour. Your partner's sign-in code would never arrive. So connect an email account of your own:
+   - Go to **Authentication → Emails → SMTP Settings** and switch on **Custom SMTP**.
+   - **Simplest free option, a Gmail account:** in that Google account, turn on 2-Step Verification, then create an **App password** (Google Account → Security → App passwords). In Supabase enter host `smtp.gmail.com`, port `465`, username = the Gmail address, password = the app password, sender email = the same Gmail address, sender name = the app's name.
+   - Any email service that gives you SMTP details works the same way (a transactional email service, or your own domain's mail). Check that service's own free limits.
+   - Supabase then allows 30 sign-in emails an hour, plenty for one family. A person can ask for a new code once a minute.
+   - Test it: on the app, sign in with an email address that is **not** your own. The code should arrive within a minute (check spam the first time).
+2. **Email codes:** go to **Authentication → Emails → Magic Link**. Supabase only lets you edit this email once your own email sender (step 1 above) is saved. Set the subject to `Your sign-in code`, click **Source** above the body, and replace the body with `Your sign-in code is {{ .Token }}`, then **Save changes**. The app signs adults in with a typed code. A link would open in Safari instead of the Home Screen app on iPhone and wouldn't sign the app in.
+3. **Kids' join codes:** go to **Authentication → Sign In / Providers** and switch on **Allow anonymous sign-ins**. Kids' phones get a sign-in with no email, but they can only see anything after a parent's join code links them to their profile.
 
 ## 3. Keys
 On the laptop, open a terminal in this folder:
@@ -58,6 +64,7 @@ node -e "console.log(require('crypto').randomBytes(24).toString('hex'))"
 
 ## 5. Schedule it
 Open `supabase/cron.sql` and replace the two `CHANGE-ME` values: your project URL, and the same CRON_SECRET. Run it in the **SQL Editor**.
+It also sets up a small daily job that clears old timer logs, so they don't fill the free database. *Ran an older `cron.sql` before 5 Dec 2026?* Run just the `trim-cron-history` block from it.
 About a minute later, run `select status_code, content from net._http_response order by created desc limit 3;`. You should see `200` with a small summary such as `{"reminders":0,...}`. If you see `401`, the two CRON_SECRET values don't match.
 
 ## 6. Put the app online
@@ -117,5 +124,7 @@ About a minute later, run `select status_code, content from net._http_response o
 
 ## Known limits
 - I tested this against a simulated backend and a local copy of the database. It has not yet been run on a live Supabase project or on real phones, so steps 6 to 7 above are the first real run.
-- If a free Supabase project has no activity for 7 days, it gets paused. Daily family use avoids that. If it ever happens, restore it from the dashboard.
+- **Pausing:** a free Supabase project is paused after 1 week of inactivity. Supabase doesn't say exactly what counts as activity, so don't count on the reminder timer keeping it awake; daily family use should. If it does get paused, nothing is lost: open the project in the Supabase dashboard and restore it with one click (possible for a year).
+- **No automatic backups on the free plan.** Supabase recommends exporting your data yourself now and then (its `supabase db dump` command) and keeping the copy somewhere else.
+- **Free plan limits, checked on supabase.com on 5 Dec 2026** (they can change): 2 active projects, 500 MB database, 1 GB file storage, 5 GB data transfer, 50,000 monthly users, 500,000 function runs a month, 200 phones connected live at once. This app's reminder timer uses about 45,000 function runs a month; everything else is tiny for one family.
 - Kids who clear their browser data or change phones need a new join code. Use **New code** on the Family tab.

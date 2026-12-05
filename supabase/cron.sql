@@ -29,11 +29,20 @@ select cron.schedule(
   $$
 );
 
+-- pg_cron keeps a log row for every run (1,440 a day from the job above) and
+-- never deletes them, so trim the log once a day (03:17 UTC) to keep the free
+-- plan's 500 MB database from slowly filling up. Running this again just updates it.
+select cron.schedule(
+  'trim-cron-history',
+  '17 3 * * *',
+  $$ delete from cron.job_run_details where end_time < now() - interval '7 days' $$
+);
+
 -- Useful checks:
 --   select * from cron.job;                                                   -- the job exists
 --   select status, return_message, start_time from cron.job_run_details
 --     order by start_time desc limit 5;                                       -- it ran
 --   select status_code, content from net._http_response order by created desc limit 5;  -- what the function answered
--- To stop it:  select cron.unschedule('send-reminders');
+-- To stop it:  select cron.unschedule('send-reminders');   (and 'trim-cron-history')
 -- To fix a typo in a secret:
 --   select vault.update_secret((select id from vault.secrets where name = 'project_url'), 'https://correct.supabase.co');
