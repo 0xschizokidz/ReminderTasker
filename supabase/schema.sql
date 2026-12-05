@@ -302,6 +302,15 @@ grant execute on function public.create_invite(uuid) to authenticated;
 grant execute on function public.redeem_invite(text) to authenticated;
 grant execute on function public.save_push_subscription(uuid, text, text, text, text) to authenticated;
 
+-- ---------- Table access for the app ----------
+-- Newer Supabase projects no longer give the API roles read/write access to new
+-- tables automatically, so grant it here. Row-level security (below) still decides
+-- which rows each person can see or change. Signed-out visitors (anon) get nothing.
+grant usage on schema public to authenticated, service_role;
+grant select, insert, update, delete on all tables in schema public to authenticated, service_role;
+revoke all on all tables in schema public from anon;
+revoke truncate, references, trigger on all tables in schema public from authenticated;
+
 -- ---------- Row-level security ----------
 
 alter table public.households         enable row level security;
@@ -432,6 +441,11 @@ returns boolean language sql stable security definer set search_path = '' as $$
   select exists (select 1 from public.chores c where c.id = p_chore
                  and (public.is_adult(c.household_id) or c.member_id = public.my_member_id(c.household_id)))
 $$;
+
+-- table access (newer Supabase projects don't grant it automatically); RLS below limits rows
+grant select, insert, update, delete on public.chores, public.chore_done to authenticated, service_role;
+revoke all on public.chores, public.chore_done from anon;
+revoke truncate, references, trigger on public.chores, public.chore_done from authenticated;
 
 alter table public.chores     enable row level security;
 alter table public.chore_done enable row level security;

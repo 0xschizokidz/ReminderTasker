@@ -157,4 +157,10 @@ reset role;
 -- cascade delete of household works with the keep-an-adult trigger
 delete from households where id=:'hh';
 select public.assert((select count(*) from tasks)=0,'cascade');
+-- table access: the app and the reminder job can use every table; signed-out visitors can't
+select public.assert(bool_and(has_table_privilege('authenticated', c.oid, 'select')), 'app can read every table'),
+       public.assert(bool_and(has_table_privilege('service_role', c.oid, 'update')), 'reminder job can update every table'),
+       public.assert(not bool_or(has_table_privilege('anon', c.oid, 'select')), 'signed-out visitors read nothing'),
+       public.assert(not bool_or(has_table_privilege('authenticated', c.oid, 'truncate')), 'app cannot truncate tables')
+  from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relkind = 'r';
 \echo ALL RLS TESTS PASSED

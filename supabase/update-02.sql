@@ -90,6 +90,11 @@ returns boolean language sql stable security definer set search_path = '' as $$
                  and (public.is_adult(c.household_id) or c.member_id = public.my_member_id(c.household_id)))
 $$;
 
+-- table access (newer Supabase projects don't grant it automatically); RLS below limits rows
+grant select, insert, update, delete on public.chores, public.chore_done to authenticated, service_role;
+revoke all on public.chores, public.chore_done from anon;
+revoke truncate, references, trigger on public.chores, public.chore_done from authenticated;
+
 alter table public.chores     enable row level security;
 alter table public.chore_done enable row level security;
 

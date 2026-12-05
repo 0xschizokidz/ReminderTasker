@@ -11,6 +11,7 @@ You'll need about 45 minutes, a laptop with Node.js 18 or later (only for making
 | `supabase/schema.sql` | The database tables and security rules. You run it once |
 | `supabase/update-01.sql` | A small fix for a database set up before 5 Dec 2026. Skip it on a new project |
 | `supabase/update-02.sql` | Adds kids' chores to a database set up before them. Skip it on a new project |
+| `supabase/update-03.sql` | Gives the app access to its tables on a database set up before 6 Dec 2026. Skip it on a new project |
 | `supabase/functions/send-reminders/index.ts` | The reminder job, which sends the notifications |
 | `supabase/cron.sql` | Runs the reminder job every minute |
 | `tools/push.js` | Makes notification keys and sends test pushes (the same tool as the notification test kit) |
@@ -33,7 +34,7 @@ Never put the private key, the CRON_SECRET or the Supabase `service_role` key in
 ## 1. Create the Supabase project
 1. Go to supabase.com and create a new project. Pick the **Southeast Asia (Singapore)** region, which is closest to Malaysia. Save the database password somewhere safe.
 2. Go to **SQL Editor → New query**. Paste all of `supabase/schema.sql` and click **Run**. You should see "Success".
-   *Already ran an older `schema.sql`?* Don't run it again. Instead paste `supabase/update-01.sql` into a new query and click **Run**, then do the same with `supabase/update-02.sql`, then redeploy the reminder function (step 4) with the latest `index.ts`.
+   *Already ran an older `schema.sql`?* Don't run it again. Instead paste `supabase/update-01.sql` into a new query and click **Run**, then do the same with `supabase/update-02.sql` and then `supabase/update-03.sql`, then redeploy the reminder function (step 4) with the latest `index.ts`.
 
 ## 2. Sign-in settings (Authentication)
 1. **Your own email sender (needed, and do it first).** Supabase's built-in sender only delivers to people on your Supabase account's team, and only 2 emails an hour. Your partner's sign-in code would never arrive. So connect an email account of your own:
@@ -125,6 +126,7 @@ About a minute later, run `select status_code, content from net._http_response o
 - Unassigned tasks with a reminder notify everyone in the household.
 
 ## Known limits
+- **If sign-in seems to fail** (the code is accepted but the app goes back or shows an error), check **Logs → API Gateway** in Supabase. Lots of `403` lines mean the app has no table access: run `supabase/update-03.sql`.
 - I tested this against a simulated backend and a local copy of the database. It has not yet been run on a live Supabase project or on real phones, so steps 6 to 7 above are the first real run.
 - **Pausing:** a free Supabase project is paused after 1 week of inactivity. Supabase doesn't say exactly what counts as activity, so don't count on the reminder timer keeping it awake; daily family use should. If it does get paused, nothing is lost: open the project in the Supabase dashboard and restore it with one click (possible for a year).
 - **No automatic backups on the free plan.** Supabase recommends exporting your data yourself now and then (its `supabase db dump` command) and keeping the copy somewhere else.
