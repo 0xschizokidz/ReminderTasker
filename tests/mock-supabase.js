@@ -4,6 +4,7 @@
   function load() {
     var db = JSON.parse(localStorage.getItem(KEY) || '{"households":[],"members":[],"tasks":[],"shopping_items":[],"push_subscriptions":[],"invites":[],"users":[]}');
     db.chores = db.chores || []; db.chore_done = db.chore_done || []; db.shops = db.shops || [];
+    db.privileges = db.privileges || []; db.star_requests = db.star_requests || []; db.star_bonus = db.star_bonus || []; db.star_events = db.star_events || [];
     return db;
   }
   function save(db) { localStorage.setItem(KEY, JSON.stringify(db)); }
@@ -16,6 +17,35 @@
   function sessUser() { var s = JSON.parse(localStorage.getItem('mock.session') || 'null'); return s && s.user; }
   function myMember(db, hh) { var u = sessUser(); return db.members.filter(function (m) { return m.household_id === hh && m.user_id === (u && u.id); })[0]; }
   window.__mockFail = false;
+  function isChild(db, id) { return db.members.some(function (m) { return m.id === id && m.role === 'child'; }); }
+  function isAdultIn(db, hh) { var m = myMember(db, hh); return !!(m && m.role === 'adult'); }
+  function setEvent(db, src, row, owner, stars, title) {
+    var i, ev = null;
+    for (i = 0; i < db.star_events.length; i++) if (db.star_events[i].source === src && db.star_events[i].source_id === row.id) { ev = db.star_events[i]; break; }
+    if (owner && isChild(db, owner)) {
+      if (ev) { ev.member_id = owner; ev.stars = stars; ev.title = title; emit('star_events', { eventType: 'UPDATE', new: ev, old: { id: ev.id } }); }
+      else { ev = { id: uuid(), household_id: row.household_id, member_id: owner, source: src, source_id: row.id, title: title, stars: stars, created_at: new Date().toISOString() }; db.star_events.push(ev); emit('star_events', { eventType: 'INSERT', new: ev, old: {} }); }
+    } else if (ev) { db.star_events.splice(i, 1); emit('star_events', { eventType: 'DELETE', new: {}, old: { id: ev.id } }); }
+  }
+  function syncStars(db, table, row) {
+    if (table === 'tasks') {
+      var ok = row.status === 'done' && !row.is_reminder && row.assignee_id;
+      setEvent(db, 'task', row, ok ? row.assignee_id : null, row.grabbed ? 2 : 1, row.title);
+    } else if (table === 'chore_done') {
+      var c = db.chores.filter(function (x) { return x.id === row.chore_id; })[0];
+      if (!c) return;
+      var owner = c.member_id || row.claimed_by || row.done_by;
+      var good = row.done && (!c.needs_check || row.confirmed_by);
+      setEvent(db, 'chore', row, good ? owner : null, c.member_id ? 1 : 2, c.title);
+    }
+  }
+  function balance(db, id) {
+    var n = 0;
+    db.star_events.forEach(function (e) { if (e.member_id === id) n += e.stars; });
+    db.star_bonus.forEach(function (e) { if (e.member_id === id) n += e.stars; });
+    db.star_requests.forEach(function (e) { if (e.member_id === id && e.status === 'approved') n -= e.stars; });
+    return n;
+  }
 
   function Q(table) { this.t = table; this.f = []; this.op = 'select'; this.one = false; this.ret = false; }
   Q.prototype.select = function () { if (this.op !== 'select') this.ret = true; return this; };
@@ -40,7 +70,7 @@
       var now = new Date().toISOString();
       if (self.op === 'select') {
         out = arr.filter(match);
-        if (['members', 'tasks', 'shopping_items', 'households', 'chores', 'chore_done', 'shops'].indexOf(self.t) >= 0) {
+        if (['members', 'tasks', 'shopping_items', 'households', 'chores', 'chore_done', 'shops', 'privileges', 'star_requests', 'star_bonus', 'star_events'].indexOf(self.t) >= 0) {
           var u = sessUser();
           var mine = db.members.filter(function (m) { return u && m.user_id === u.id; }).map(function (m) { return m.household_id; });
           out = out.filter(function (r) { return mine.indexOf(r.household_id || r.id) >= 0; });
@@ -53,11 +83,16 @@
           var me = myMember(db, x.household_id);
           if (self.t === 'tasks') { x.created_by = me && me.id; x.status = x.status || 'open'; }
           if (self.t === 'shopping_items' || self.t === 'chores' || self.t === 'shops') x.created_by = me && me.id;
-          if (self.t === 'chore_done') { x.done = x.done !== false; x.done_by = x.done ? me && me.id : null; x.done_at = x.done ? now : null; if (x.claimed_by) x.claimed_by = me && me.id; }
+          if (self.t === 'chore_done') { x.done = x.done !== false; x.done_by = x.done ? me && me.id : null; x.done_at = x.done ? now : null; if (x.claimed_by) x.claimed_by = me && me.id;
+            x.confirmed_by = x.done && me && me.role === 'adult' ? me.id : null; }
+          if (self.t === 'tasks') x.grabbed = false;
+          if (self.t === 'privileges') x.created_by = me && me.id;
+          if (self.t === 'star_bonus') { x.created_by = me && me.id; x.kind = 'manual'; x.on_date = null; }
           if (self.t === 'members') { x.user_id = null; x.avatar_color = x.avatar_color || '#B9A8FF'; }
           arr.push(x); return x;
         });
         if (rows.indexOf(null) >= 0) return { data: null, error: { message: 'duplicate key', code: '23505' } };
+        rows.forEach(function (x) { syncStars(db, self.t, x); });
         save(db); rows.forEach(function (x) { emit(self.t, { eventType: 'INSERT', new: x, old: {} }); });
         out = rows;
       } else if (self.op === 'update') {
@@ -65,9 +100,11 @@
           var me = myMember(db, r.household_id);
           if (self.t === 'tasks' && self.patch.status && self.patch.status !== r.status) { r.done_at = self.patch.status === 'done' ? now : null; r.done_by = self.patch.status === 'done' ? me && me.id : null; }
           if (self.t === 'shopping_items' && 'checked' in self.patch && self.patch.checked !== r.checked) { r.checked_by = self.patch.checked ? me && me.id : null; }
-          if (self.t === 'chore_done' && 'done' in self.patch && self.patch.done !== r.done) { r.done_by = self.patch.done ? me && me.id : null; r.done_at = self.patch.done ? now : null; }
+          if (self.t === 'chore_done' && 'done' in self.patch && self.patch.done !== r.done) { r.done_by = self.patch.done ? me && me.id : null; r.done_at = self.patch.done ? now : null;
+            r.confirmed_by = self.patch.done && me && me.role === 'adult' ? me.id : null; }
+          if (self.t === 'tasks' && 'assignee_id' in self.patch && self.patch.assignee_id !== r.assignee_id) r.grabbed = !r.assignee_id && !!self.patch.assignee_id && self.patch.assignee_id === (me && me.id);
           if (self.t === 'chore_done' && self.patch.claimed_by) self.patch.claimed_by = me && me.id;
-          Object.assign(r, self.patch); r.updated_at = now; return r;
+          Object.assign(r, self.patch); r.updated_at = now; syncStars(db, self.t, r); return r;
         });
         save(db); out.forEach(function (x) { emit(self.t, { eventType: 'UPDATE', new: x, old: { id: x.id } }); });
       } else {
@@ -127,6 +164,51 @@
         save(db); return { data: inv.household_id, error: null };
       }
       if (name === 'save_push_subscription') { db.push_subscriptions.push(a); save(db); return { data: null, error: null }; }
+      function fail(msg) { return { data: null, error: { message: msg } }; }
+      if (name === 'star_totals') {
+        return { data: db.members.filter(function (m) { return m.household_id === a.p_household && m.role === 'child'; }).map(function (m) {
+          var e = 0, b = 0, sp = 0;
+          db.star_events.forEach(function (x) { if (x.member_id === m.id) e += x.stars; });
+          db.star_bonus.forEach(function (x) { if (x.member_id === m.id) b += x.stars; });
+          db.star_requests.forEach(function (x) { if (x.member_id === m.id && x.status === 'approved') sp += x.stars; });
+          return { member_id: m.id, earned: e, bonus: b, spent: sp, balance: e + b - sp };
+        }), error: null };
+      }
+      if (name === 'ask_reward') {
+        var pv = db.privileges.filter(function (x) { return x.id === a.p_privilege; })[0];
+        if (!pv) return fail('That reward is no longer on the list.');
+        var me = myMember(db, pv.household_id);
+        if (!me || me.role !== 'child') return fail('Only kids can ask for rewards.');
+        if (db.star_requests.some(function (x) { return x.member_id === me.id && x.privilege_id === pv.id && x.status === 'pending'; })) return fail('You already asked for that. Waiting for a parent.');
+        if (balance(db, me.id) < pv.stars) return fail('Not enough stars yet.');
+        if (pv.minutes && !a.p_starts_at) return fail('Pick when you want to start.');
+        var rq = { id: uuid(), household_id: pv.household_id, member_id: me.id, privilege_id: pv.id, title: pv.title, stars: pv.stars, status: 'pending', created_at: new Date().toISOString(),
+          starts_at: pv.minutes ? a.p_starts_at : null, minutes: pv.minutes || null };
+        db.star_requests.push(rq); save(db); emit('star_requests', { eventType: 'INSERT', new: rq, old: {} });
+        return { data: rq.id, error: null };
+      }
+      if (name === 'decide_reward' || name === 'undo_reward') {
+        var r0 = db.star_requests.filter(function (x) { return x.id === a.p_request; })[0];
+        if (!r0 || !isAdultIn(db, r0.household_id)) return fail('Only a parent in this household can do that.');
+        if (name === 'undo_reward') { if (r0.status !== 'approved') return fail('Only an approved reward can be undone.'); r0.status = 'undone'; }
+        else {
+          if (r0.status !== 'pending') return fail('That request was already answered.');
+          if (a.p_approve && balance(db, r0.member_id) < r0.stars) return fail('Not enough stars for that any more.');
+          r0.status = a.p_approve ? 'approved' : 'declined';
+        }
+        r0.decided_by = myMember(db, r0.household_id).id; r0.decided_at = new Date().toISOString();
+        save(db); emit('star_requests', { eventType: 'UPDATE', new: r0, old: { id: r0.id } });
+        return { data: null, error: null };
+      }
+      if (name === 'check_chore') {
+        var d0 = db.chore_done.filter(function (x) { return x.id === a.p_tick; })[0];
+        if (!d0 || !isAdultIn(db, d0.household_id)) return fail('Only a parent in this household can do that.');
+        if (a.p_ok) { if (d0.done) d0.confirmed_by = myMember(db, d0.household_id).id; }
+        else { d0.done = false; d0.done_by = null; d0.done_at = null; d0.confirmed_by = null; }
+        syncStars(db, 'chore_done', d0);
+        save(db); emit('chore_done', { eventType: 'UPDATE', new: d0, old: { id: d0.id } });
+        return { data: null, error: null };
+      }
       return { data: null, error: { message: 'unknown rpc ' + name } };
     });
   }

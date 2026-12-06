@@ -293,6 +293,28 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
   await p.click('.kidrow:has-text("Khayla")'); await sleep(200);
   console.log('tap opens:', await p.textContent('nav button.on, nav button[aria-current=page]').catch(() => '?'), '| for:', await p.textContent('button[data-act=chores-for].sel, button[data-act=chores-for][aria-pressed=true]').catch(() => '?'));
   await p.click('button[data-tab=family]'); await sleep(200);
+  // Stars: Mum adds two rewards, gives Khayla a bonus, and makes a "parent checks it" chore
+  for (const [t, n] of [['Screen time', '3'], ['Sleepover', '50']]) {
+    await p.click('button[data-act=new-privilege]'); await sleep(150);
+    await p.fill('form[data-form=privilege] input[name=title]', t); await p.fill('form[data-form=privilege] input[name=stars]', n);
+    if (t === 'Screen time') await p.selectOption('form[data-form=privilege] select[name=minutes]', '60');
+    await p.click('form[data-form=privilege] button:has-text("Add")'); await sleep(250);
+  }
+  console.log('family rewards:', await p.$$eval('[data-act=edit-privilege]', e => e.map(x => x.innerText.replace(/\s+/g, ' ').trim())));
+  await p.click('button[data-act=give-bonus]'); await sleep(150);
+  await p.click('button[data-act=bonus-stars][data-v="2"]'); await sleep(100);
+  await p.fill('form[data-form=bonus] input[name=reason]', 'Helped Grandma');
+  await p.click('form[data-form=bonus] button:has-text("Give")'); await sleep(900);
+  console.log('bonus toast:', await p.textContent('#toast'), '| Khayla pill:', await p.textContent('button[data-act=rewards]:has-text("Khayla")'));
+  await p.screenshot({ path: 'shot-10-family-rewards.png', fullPage: true });
+  await p.click('button[data-tab=chores]'); await sleep(150);
+  await p.click('button[data-act=chores-for]:has-text("Khayla")'); await sleep(100);
+  await p.click('button[data-act=new-chore]'); await sleep(150);
+  await p.fill('form[data-form=chore] input[name=title]', 'Clean room');
+  await p.click('button[data-act=chore-check][data-v="1"]'); await sleep(100);
+  console.log('check hint:', await p.textContent('form[data-form=chore] .field:has(button[data-act=chore-check]) .small'));
+  await p.click('form[data-form=chore] button:has-text("Add")'); await sleep(300);
+  await p.click('button[data-tab=family]'); await sleep(200);
   // Kid joins on page 2 after sign out of p1 (same storage): simulate new device
   await p2.close();
   await p.click('button[data-act=sign-out]'); await sleep(400);
@@ -325,10 +347,56 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
   console.log('grab saved: claimed by kid', wash && wash.claimed_by === kidId, '| done by kid', wash && wash.done_by === kidId,
     '| monthly tick on 1st of month:', tidy && tidy.on_date === new Date().toISOString().slice(0, 8) + '01');
   await p.screenshot({ path: 'shot-8-chores-kid.png', fullPage: true });
+  // Kid: stars on Today, a "parent checks it" chore waits, ask for a reward, save for another
+  await p.click('button[data-tab=today]'); await sleep(300);
+  console.log('kid star pill:', await p.textContent('.starpill'), '| earn tags:', await p.$$eval('.card .m .earn', e => e.length));
+  await p.click('.card:has-text("Clean room") .chk'); await sleep(500);
+  console.log('clean room waits:', await p.$eval('.card:has-text("Clean room") .chk', e => e.className), '|', await p.textContent('.card:has-text("Clean room") .m'));
+  const before = await p.textContent('.starpill');
+  await p.click('.starpill'); await sleep(200);
+  console.log('rewards sheet:', await p.textContent('.sheet h3'), await p.textContent('.starbig'), '| rows:', await p.$$eval('.rrow', e => e.map(x => x.innerText.replace(/\s+/g, ' ').trim())));
+  await p.click('.rrow:has-text("Screen time") button[data-act=ask-reward]'); await sleep(200);
+  console.log('when sheet:', await p.textContent('.sheet h3'), '|', await p.textContent('.ask-sum'));
+  await p.fill('form[data-form=ask] input[name=time]', '23:59'); await sleep(100);
+  console.log('summary follows the time:', await p.textContent('.ask-sum'));
+  await p.screenshot({ path: 'shot-11b-ask-when.png' });
+  await p.click('button[data-act=ask-now]'); await sleep(700);
+  console.log('asked:', await p.textContent('#toast'), '| row now:', (await p.textContent('.rrow:has-text("Screen time")')).replace(/\s+/g, ' ').trim());
+  await p.click('.rrow:has-text("Sleepover") button[data-act=pin-goal]'); await sleep(150);
+  await p.screenshot({ path: 'shot-11-kid-rewards.png', fullPage: true });
+  await p.click('.sheet button:has-text("Close")'); await sleep(150);
+  console.log('goal card:', (await p.textContent('.card.goal')).replace(/\s+/g, ' ').trim(), '| pill before/after:', before, await p.textContent('.starpill'));
+  await p.screenshot({ path: 'shot-12-kid-today-stars.png', fullPage: true });
   // Themes: a kid picks their own; it applies at once and only on this phone
   await p.click('button[data-tab=family]'); await sleep(200);
   await p.click('button[data-act=theme][data-v=kawaii]'); await sleep(200);
   console.log('kid theme:', await p.evaluate(() => document.documentElement.dataset.theme), '| picker shows', (await p.$$('button[data-act=theme]')).length, 'themes');
+  // Mum signs back in: approves the request, checks Clean room, then undoes the approval
+  await p.click('button[data-act=sign-out]'); await sleep(400);
+  await p.click('text=Sign in with email');
+  await p.fill('input[name=email]', 'izzah@example.com'); await p.click('text=Email me a code'); await sleep(200);
+  await p.fill('input[name=code]', '123456'); await p.click('button:has-text("Sign in")'); await sleep(900);
+  await p.click('button[data-tab=today]'); await sleep(300);
+  console.log('mum today headings:', await p.$$eval('h2', e => e.map(x => x.textContent)));
+  console.log('request card:', (await p.textContent('.card.ask')).replace(/\s+/g, ' ').trim());
+  await p.screenshot({ path: 'shot-13-parent-approvals.png', fullPage: true });
+  const kidStars = async () => (await p.textContent('.kidrow .kstars')).trim();
+  const s0 = await kidStars();
+  await p.click('button[data-act=check][data-v="1"]'); await sleep(700);
+  const s1 = await kidStars();
+  await p.click('button[data-act=decide][data-v="1"]'); await sleep(900);
+  const s2 = await kidStars();
+  console.log('stars: before', s0, '| after check', s1, '| after approve', s2, '| sections left:', await p.$$eval('h2', e => e.map(x => x.textContent)));
+  console.log('in use:', await p.$$eval('.card.inuse', e => e.map(x => x.innerText.replace(/\s+/g, ' ').trim())), '| live:', await p.$$eval('.card.inuse.live', e => e.length));
+  await p.screenshot({ path: 'shot-14-in-use.png', fullPage: true });
+  await p.click('button[data-tab=family]'); await sleep(200);
+  await p.click('button[data-act=rewards]:has-text("Khayla")'); await sleep(200);
+  console.log('history:', await p.$$eval('.hrow', e => e.slice(0, 4).map(x => x.innerText.replace(/\s+/g, ' ').trim())));
+  await p.click('.hrow:has-text("Screen time") button[data-act=undo-reward]'); await p.click('.hrow:has-text("Screen time") button[data-act=undo-reward]'); await sleep(900);
+  console.log('after undo:', await p.textContent('.starbig'), '| row:', (await p.textContent('.hrow:has-text("Screen time")')).replace(/\s+/g, ' ').trim());
+  const db4 = await p.evaluate(() => JSON.parse(localStorage.getItem('mockdb')));
+  console.log('db: request', db4.star_requests.map(r => r.status), '| bonus kinds', db4.star_bonus.map(b => b.kind + ' ' + b.stars));
+  await p.click('.sheet button:has-text("Close")');
   console.log('ERRORS:', errs);
   await b.close();
 })().catch(e => { console.error('TEST FAILED', e); process.exit(1); });

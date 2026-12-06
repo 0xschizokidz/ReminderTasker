@@ -1,5 +1,5 @@
 // Family app service worker: offline app shell + notifications.
-var CACHE = 'family-mvp-9';
+var CACHE = 'family-mvp-10';
 var SHELL = ['./', 'index.html', 'styles.css', 'app.js', 'config.js', 'manifest.webmanifest',
   'icon-192.png', 'icon-512.png', 'apple-touch-icon.png'];
 var LIB = 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2';

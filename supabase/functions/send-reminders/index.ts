@@ -1,8 +1,11 @@
 // Supabase Edge Function: send-reminders
-// Runs every minute (scheduled by cron.sql). Sends only two kinds of notification:
+// Runs every minute (scheduled by cron.sql). Sends only these notifications:
 //   1. the daily morning summary (per household, at morning_summary_time)
 //   2. set-time reminders (tasks whose remind_at has arrived)
+//   3. to parents: a kid asked for a reward (owner's call, 6 Dec 2026)
+//   4. to a kid: their timed reward (say 1 hour of screen time) is over
 // Nothing else: no overdue, repeat or on-assignment notifications.
+// It also adds the perfect-day bonus star once a day, just after midnight.
 //
 // Secrets to set in Supabase > Edge Functions > Secrets:
 //   VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, VAPID_SUBJECT (mailto:...), CRON_SECRET
@@ -168,7 +171,7 @@ Deno.serve(async (req) => {
     return new Response('VAPID secrets missing', { status: 500 });
   }
 
-  const stats = { reminders: 0, summaries: 0, sent: 0, failed: 0, expiredSubs: 0, skippedStale: 0, householdErrors: 0 };
+  const stats = { reminders: 0, summaries: 0, rewardAsks: 0, timesUp: 0, perfectDays: 0, sent: 0, failed: 0, expiredSubs: 0, skippedStale: 0, householdErrors: 0 };
   const subsCache = new Map<string, Sub[]>();
 
   async function subsFor(memberIds: string[]): Promise<Sub[]> {
@@ -234,7 +237,80 @@ Deno.serve(async (req) => {
     }
   }
 
+  // ---- 3. Reward requests: a kid asked for a privilege, tell the parents (owner's call) ----
+  const { data: asks } = await db.from('star_requests')
+    .update({ notified_at: nowIso })
+    .eq('status', 'pending').is('notified_at', null)
+    .select('id, household_id, member_id, title, stars');
+  for (const r of asks ?? []) {
+    const { data: ms } = await db.from('members').select('id, display_name, role').eq('household_id', r.household_id);
+    const kid = (ms ?? []).find((m) => m.id === r.member_id);
+    const parents = (ms ?? []).filter((m) => m.role === 'adult').map((m) => m.id);
+    stats.rewardAsks++;
+    await notify(parents, {
+      title: 'Reward request',
+      body: `${kid?.display_name ?? 'A kid'} asks for ${r.title} (${r.stars} ★)`,
+      url: './',
+      tag: `ask-${r.id}`,
+    });
+  }
+
+  // ---- 3b. Timed rewards (say 1 hour of screen time): tell the kid when the time is up ----
+  const { data: running } = await db.from('star_requests')
+    .select('id, member_id, title, starts_at, minutes')
+    .eq('status', 'approved').is('end_notified_at', null).not('starts_at', 'is', null).lte('starts_at', nowIso);
+  for (const r of running ?? []) {
+    const ends = new Date(r.starts_at).getTime() + (r.minutes ?? 0) * 60000;
+    if (ends > Date.now()) continue;                                          // still going
+    const { data: mine } = await db.from('star_requests').update({ end_notified_at: nowIso })
+      .eq('id', r.id).is('end_notified_at', null).select('id');
+    if (!mine?.length) continue;                                              // another run took it
+    if (Date.now() - ends > 2 * 3600 * 1000) { stats.skippedStale++; continue; }   // long gone (e.g. after downtime)
+    stats.timesUp++;
+    await notify([r.member_id], { title: "Time's up", body: `${r.title} is over.`, url: './', tag: `timesup-${r.id}` });
+  }
+
+  // ---- 4. Perfect-day bonus: once a day, after midnight, +1 star for each kid who did everything yesterday ----
+  const { data: allHouseholds } = await db.from('households').select('id, timezone, last_perfect_on');
+  for (const h of allHouseholds ?? []) {
+    try {
+      await perfectDays(h);
+    } catch (e) {
+      stats.householdErrors++;
+      console.error('perfect days failed', h.id, String(e));
+    }
+  }
+
   return new Response(JSON.stringify(stats), { headers: { 'Content-Type': 'application/json' } });
+
+  async function perfectDays(h: { id: string; timezone: string; last_perfect_on: string | null }) {
+    const day = previousDay(localNow(h.timezone).date);
+    if (h.last_perfect_on && h.last_perfect_on >= day) return;
+    const { data: won } = await db.from('households').update({ last_perfect_on: day })
+      .eq('id', h.id).or(`last_perfect_on.is.null,last_perfect_on.lt.${day}`).select('id');
+    if (!won?.length) return;                                                 // another run already did it
+    const monthKey = day.slice(0, 8) + '01';
+    const [{ data: kids }, { data: chores }, { data: ticks }, { data: tasks }] = await Promise.all([
+      db.from('members').select('id').eq('household_id', h.id).eq('role', 'child'),
+      db.from('chores').select('id, title, member_id, due_time, days, repeat, month_week, every_months, created_at, needs_check').eq('household_id', h.id),
+      db.from('chore_done').select('chore_id, on_date, done, claimed_by, confirmed_by').eq('household_id', h.id).in('on_date', [monthKey, day]),
+      db.from('tasks').select('assignee_id, status').eq('household_id', h.id).eq('due_on', day).eq('is_reminder', false).not('assignee_id', 'is', null),
+    ]);
+    const all = (chores ?? []) as (Chore & { needs_check: boolean })[];
+    const tk = (ticks ?? []) as (Tick & { confirmed_by: string | null })[];
+    const tickOf = (c: Chore) => tk.find((t) => t.chore_id === c.id && t.on_date === (c.repeat === 'monthly' ? monthKey : day));
+    for (const kid of kids ?? []) {
+      // that day's chores for this kid (its own, and up-for-grabs ones they grabbed), and its tasks due that day
+      const due = all.filter((c) => (c.member_id === kid.id || (!c.member_id && tickOf(c)?.claimed_by === kid.id)) && choreDueToday(c, day, []));
+      const chOk = due.map((c) => { const t = tickOf(c); return !!t?.done && (!c.needs_check || !!t.confirmed_by); });
+      const tsOk = (tasks ?? []).filter((t) => t.assignee_id === kid.id).map((t) => t.status === 'done');
+      const items = chOk.concat(tsOk);
+      if (!items.length || items.some((ok) => !ok)) continue;
+      const { error } = await db.from('star_bonus').insert({ household_id: h.id, member_id: kid.id, stars: 1, reason: 'Perfect day', kind: 'perfect', on_date: day });
+      if (!error) stats.perfectDays++;
+      else if (error.code !== '23505') console.error('perfect day bonus failed', h.id, error.message);   // 23505 = already given
+    }
+  }
 
   async function morningSummary(h: { id: string; timezone: string; morning_summary_time: string; last_summary_on: string | null }) {
     const clock = localNow(h.timezone);

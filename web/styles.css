@@ -209,6 +209,32 @@ button.pill { cursor: pointer; min-height: 40px; }
 .kname { font-size: 17px; font-weight: 600; }
 .kgo { font-size: 24px; color: var(--muted); padding: 0 4px; }
 .kdone { flex: none; font-size: 13px; font-weight: 700; padding: 3px 10px; border-radius: 999px; background: var(--done-bg); color: var(--ink); border: var(--bw) solid var(--line); }
+/* Stars and privileges */
+.headbtns { display: flex; gap: 6px; flex: none; align-items: center; }
+.pill.starpill { background: var(--accent); color: var(--on-accent); cursor: pointer; min-height: 40px; font-size: 16px; }
+.kstars { font-size: 13px; font-weight: 700; color: var(--muted); }
+.earn { font-weight: 700; color: var(--ink); white-space: nowrap; }
+.card.goal { display: flex; align-items: center; gap: 12px; width: 100%; text-align: left; font: inherit; color: var(--ink); cursor: pointer; }
+.card.ask { display: flex; flex-direction: column; align-items: stretch; gap: 10px; }
+.askline { display: flex; align-items: center; gap: 12px; }
+.checkbtns { display: flex; flex-direction: column; gap: 6px; flex: none; }
+.chk.wait, .tick.wait { background: var(--today-bg); color: var(--ink); border-style: dashed; border-color: var(--line); }
+.starbig { font-family: var(--font-head); font-size: 44px; font-weight: var(--w-head); text-align: center; line-height: 1.1; }
+.sheet h4 { margin: 6px 0 0; font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+.rrow { display: flex; align-items: center; gap: 10px; padding: 8px 12px; background: var(--surface); border: var(--bw) solid var(--line); border-radius: min(var(--r-card), 16px); }
+.rright { display: flex; align-items: center; gap: 8px; flex: none; }
+.pin { width: 40px; height: 40px; border-radius: 50%; border: var(--bw) solid var(--line); background: var(--surface); color: var(--ink); font-size: 20px; cursor: pointer; padding: 0; }
+.pin.on { background: var(--accent); color: var(--on-accent); }
+.hist { display: flex; flex-direction: column; }
+.hrow { display: flex; align-items: center; gap: 10px; padding: 7px 0; border-top: 1.5px dashed var(--dot); }
+.hrow:first-child { border-top: 0; }
+.htext { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.hn { font-weight: 700; min-width: 34px; text-align: right; }
+.hn.minus { color: var(--danger); }
+.btn[disabled] { opacity: .55; cursor: not-allowed; }
+.card.inuse .usestate { flex: none; font-size: 13px; font-weight: 700; padding: 4px 10px; border-radius: 999px; border: var(--bw) solid var(--line); background: var(--surface); color: var(--ink); }
+.card.inuse.live { background: var(--today-bg); }
+.card.inuse.live .usestate { background: var(--accent); color: var(--on-accent); }
 .bigtick { width: 52px; height: 52px; flex: none; padding: 0; border: calc(var(--bw) + 1px) solid var(--line); border-radius: var(--r-chk); background: var(--surface); color: var(--ink); font-size: 22px; font-weight: 700; cursor: pointer; }
 .bigtick.on { background: var(--success); border-color: var(--success); color: var(--on-success); }
 .irows { padding: 2px 0; }

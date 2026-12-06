@@ -6,7 +6,7 @@
 
   var CFG = window.APP_CONFIG || {};
   var APP_NAME = CFG.APP_NAME || 'Family';
-  var VERSION = 'mvp-9';
+  var VERSION = 'mvp-10';
   var COLORS = ['#B9A8FF', '#FF8A7A', '#3DCBA8', '#FFC93C', '#7FC8F8', '#F7A8D8', '#A8E06C', '#FFB36B'];
   // Looks each person can pick for their own phone (styles.css has the details).
   // mini = colours for the little preview; bar = the phone's status bar colour.
@@ -145,6 +145,8 @@
     busy: false,
     tab: LS.get('tab', 'today'),
     hh: null, me: null, members: [], tasks: [], items: [], chores: [], choreDone: [], shops: [],
+    privileges: [], requests: [], bonus: [], starEvents: [], stars: {},   // stars: kid id -> {earned, bonus, spent, balance}
+    goal: LS.get('goal', null),  // this phone's kid: the reward they're saving for
     upTab: LS.get('upTab', 'reminders'), // Upcoming tab: 'reminders' | 'tasks'
     addShop: LS.get('addShop', null), // which shop the Shopping add box files new items under (null = any shop)
     choresFor: null,           // whose timetable the Chores tab shows
@@ -163,12 +165,14 @@
   function isAdult() { return S.me && S.me.role === 'adult'; }
   function list(table) {
     return table === 'tasks' ? S.tasks : table === 'chores' ? S.chores : table === 'chore_done' ? S.choreDone
-      : table === 'shops' ? S.shops : S.items;
+      : table === 'shops' ? S.shops : table === 'privileges' ? S.privileges : table === 'star_requests' ? S.requests
+        : table === 'star_bonus' ? S.bonus : table === 'star_events' ? S.starEvents : S.items;
   }
 
   function saveCache() {
     if (!S.session || !S.hh) return;
-    LS.set('cache', { uid: S.session.user.id, hh: S.hh, me: S.me, members: S.members, tasks: S.tasks, items: S.items, chores: S.chores, choreDone: S.choreDone, shops: S.shops });
+    LS.set('cache', { uid: S.session.user.id, hh: S.hh, me: S.me, members: S.members, tasks: S.tasks, items: S.items, chores: S.chores, choreDone: S.choreDone, shops: S.shops,
+      privileges: S.privileges, requests: S.requests, bonus: S.bonus, starEvents: S.starEvents, stars: S.stars });
   }
 
   var toastTimer = null;
@@ -193,6 +197,7 @@
         row.done = row.done !== false;
         row.done_at = row.done ? nowIso : null; row.done_by = row.done ? S.me && S.me.id : null;
         if (row.claimed_by) row.claimed_by = S.me && S.me.id;   // grabbing is always for yourself
+        row.confirmed_by = row.done && isAdult() ? S.me.id : null;
       }
       arr.push(row);
     } else if (op.kind === 'update' && row) {
@@ -207,6 +212,7 @@
       if (op.table === 'chore_done' && 'done' in op.patch && op.patch.done !== row.done) {
         row.done_at = op.patch.done ? nowIso : null;
         row.done_by = op.patch.done ? S.me && S.me.id : null;
+        row.confirmed_by = op.patch.done && isAdult() ? S.me.id : null;   // a parent's tick counts as checked
       }
       Object.assign(row, op.patch);
     } else if (op.kind === 'delete' && row) {
@@ -282,11 +288,18 @@
         sb.from('shopping_items').select('*').eq('household_id', hhId).order('created_at'),
         sb.from('chores').select('*').eq('household_id', hhId).order('created_at'),
         sb.from('chore_done').select('*').eq('household_id', hhId).gte('on_date', addDays(todayStr(), -60)),
-        sb.from('shops').select('*').eq('household_id', hhId).order('created_at')
+        sb.from('shops').select('*').eq('household_id', hhId).order('created_at'),
+        sb.from('privileges').select('*').eq('household_id', hhId).order('stars'),
+        sb.from('star_requests').select('*').eq('household_id', hhId).or('status.eq.pending,created_at.gte.' + since).order('created_at'),
+        sb.from('star_bonus').select('*').eq('household_id', hhId).gte('created_at', since).order('created_at'),
+        sb.from('star_events').select('*').eq('household_id', hhId).gte('created_at', since).order('created_at'),
+        sb.rpc('star_totals', { p_household: hhId })
       ]).then(function (res) {
         for (var i = 0; i < res.length; i++) if (res[i].error) throw res[i].error;
         S.hh = res[0].data; S.members = res[1].data; S.tasks = res[2].data; S.items = res[3].data;
         S.chores = res[4].data; S.choreDone = res[5].data; S.shops = res[6].data;
+        S.privileges = res[7].data; S.requests = res[8].data; S.bonus = res[9].data; S.starEvents = res[10].data;
+        setStars(res[11].data);
         S.me = memberById(pick.id) || pick;
         S.outbox.forEach(applyLocal);                         // keep unsynced changes visible
         S.view = 'main';
@@ -299,6 +312,7 @@
       if (c && c.uid === uid) {
         S.hh = c.hh; S.me = c.me; S.members = c.members; S.tasks = c.tasks; S.items = c.items;
         S.chores = c.chores || []; S.choreDone = c.choreDone || []; S.shops = c.shops || [];
+        S.privileges = c.privileges || []; S.requests = c.requests || []; S.bonus = c.bonus || []; S.starEvents = c.starEvents || []; S.stars = c.stars || {};
         S.view = 'main';
         render();
         if (!isNetErr(err)) toast('Could not refresh: ' + err.message);
@@ -321,6 +335,10 @@
       .on('postgres_changes', { event: '*', schema: 'public', table: 'chores', filter: f }, function (p) { onChange('chores', p); })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'chore_done', filter: f }, function (p) { onChange('chore_done', p); })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'shops', filter: f }, function (p) { onChange('shops', p); })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'privileges', filter: f }, function (p) { onChange('privileges', p); })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'star_requests', filter: f }, function (p) { onChange('star_requests', p); })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'star_bonus', filter: f }, function (p) { onChange('star_bonus', p); })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'star_events', filter: f }, function (p) { onChange('star_events', p); })
       .subscribe();
   }
 
@@ -339,8 +357,33 @@
     if (table === 'members' && S.me && id === S.me.id && p.new) S.me = p.new;
     // re-apply any of my unsynced changes to this row, so they don't flicker back
     S.outbox.forEach(function (op) { if (op.id === id && op.table === table) applyLocal(op); });
+    if (/^star_/.test(table)) refreshStars();
     saveCache();
     render();
+  }
+
+  // ---------- stars: totals come from the server (they cover all time, not just what's loaded) ----------
+  function setStars(rows) {
+    S.stars = {};
+    (rows || []).forEach(function (r) { S.stars[r.member_id] = r; });
+  }
+  var starTimer = null;
+  function refreshStars() {                 // a burst of changes -> one fetch
+    clearTimeout(starTimer);
+    starTimer = setTimeout(function () {
+      if (!S.hh || !S.online) return;
+      sb.rpc('star_totals', { p_household: S.hh.id }).then(function (r) {
+        if (r.error) return;
+        setStars(r.data); saveCache(); render();
+      });
+    }, 400);
+  }
+  // fetch the reward requests again after asking / answering (realtime also brings them)
+  function refreshRequests() {
+    if (!S.hh) return Promise.resolve();
+    var since = new Date(Date.now() - 60 * 864e5).toISOString();
+    return sb.from('star_requests').select('*').eq('household_id', S.hh.id).or('status.eq.pending,created_at.gte.' + since).order('created_at')
+      .then(function (r) { if (!r.error) { S.requests = r.data; saveCache(); render(); } refreshStars(); });
   }
 
   // ---------- auth ----------
@@ -449,6 +492,7 @@
         var m = memberById(c.assignee_id); return m ? esc(m.display_name) + (c.status === 'done' ? ' ✓' : '') : null;
       }).filter(function (v) { return v; });
       if (others.length) bits.push('with ' + others.join(', '));
+      if (isKid() && x.assignee_id === S.me.id && !x.is_reminder) bits.push(starTag(x.grabbed ? 2 : 1));
       if (x.due_on && x.due_on !== todayStr()) bits.push(fmtDay(x.due_on));
       if (detail) {
         if (x.due_time) bits.push(fmtTime(x.due_time));
@@ -479,7 +523,7 @@
   }
   function grabCard(x) {
     return '<div class="card grab"><div class="body" data-act="edit-task" data-id="' + x.id + '"><div class="t">' + esc(x.title) + '</div>' +
-      '<div class="m">Up for grabs' + (x.due_time ? ' · ' + fmtTime(x.due_time) : '') + '</div></div>' +
+      '<div class="m">Up for grabs' + (x.due_time ? ' · ' + fmtTime(x.due_time) : '') + (isKid() ? ' · ' + starTag(2) : '') + '</div></div>' +
       '<button class="btn" data-act="grab" data-id="' + x.id + '">Grab it</button></div>';
   }
 
@@ -494,14 +538,15 @@
     var n = streak();
     var head, sub;
     if (!m.total) { head = 'A clear day'; sub = m.grabs.length ? 'Grab something below, or add a task.' : 'Nothing due. Add a task below.'; }
-    else if (m.done === m.total) { head = 'Perfect day!'; sub = 'Everything done. Brilliant teamwork.'; }
+    else if (m.done === m.total) { head = 'Perfect day!'; sub = isKid() ? 'Everything done. Your bonus star comes after midnight.' : 'Everything done. Brilliant teamwork.'; }
     else if (m.total - m.done === 1) { head = 'Nearly a perfect day!'; sub = '1 to go. You can do it.'; }
     else if (m.done === 0) { head = "Let's get going"; sub = m.total + ' things today.'; }
     else { head = 'Nice, keep going'; sub = (m.total - m.done) + ' to go.'; }
 
     var h = '<div class="head"><h1>' + greeting() + '</h1>' +
-      (n ? '<span class="pill">' + starSvg() + n + ' day streak</span>' : '') + '</div>';
+      '<div class="headbtns">' + (n ? '<span class="pill">' + starSvg() + n + ' day streak</span>' : '') + (isKid() ? starPill(S.me.id) : '') + '</div></div>';
     h += '<div class="card progress">' + ring(m.done, m.total) + '<div><div class="head2">' + head + '</div><div class="sub2">' + sub + '</div></div></div>';
+    h += goalCard() + askCards() + inUseCards() + checkCards();
 
     if (m.reminders.length) {
       h += '<h2>Happening today</h2><div class="stack">' + m.reminders.map(function (x) { return reminderCard(x); }).join('') + '</div>';
@@ -529,6 +574,131 @@
     return h;
   }
 
+  // ---------- stars and privileges ----------
+  function isKid() { return !!(S.me && S.me.role === 'child'); }
+  function kidsList() { return S.members.filter(function (m) { return m.role === 'child'; }); }
+  function starsOf(id) { var t = S.stars[id]; return t ? t.balance : 0; }
+  function privilegeById(id) { for (var i = 0; i < S.privileges.length; i++) if (S.privileges[i].id === id) return S.privileges[i]; return null; }
+  function privilegesSorted() { return S.privileges.slice().sort(function (a, b) { return a.stars - b.stars || a.title.localeCompare(b.title); }); }
+  function starTag(n) { return '<span class="earn">+' + n + ' ★</span>'; }
+  // ---- timed rewards (say 1 hour of screen time) ----
+  var LENGTHS = [['', 'Not timed'], ['15', '15 min'], ['30', '30 min'], ['45', '45 min'], ['60', '1 hour'], ['90', '1½ hours'], ['120', '2 hours'], ['180', '3 hours']];
+  function lengthText(min) {
+    if (!min) return '';
+    if (min < 60) return min + ' min';
+    var h = min / 60;
+    return (h === 1 ? '1 hour' : (h % 1 === 0.5 ? Math.floor(h) + '½' : h % 1 ? h.toFixed(1) : h) + ' hours');
+  }
+  function hhTz() { return (S.hh && S.hh.timezone) || undefined; }
+  function clockOf(ms) {   // "4:00 PM" in the household's time zone
+    try { return new Date(ms).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', timeZone: hhTz() }); }
+    catch (e) { return new Date(ms).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }); }
+  }
+  function dayOf(ms) {     // "2026-12-07" in the household's time zone
+    try { return new Intl.DateTimeFormat('en-CA', { timeZone: hhTz(), year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(ms)); }
+    catch (e) { return localDateOf(new Date(ms).toISOString()); }
+  }
+  function slotText(startMs, minutes) {
+    var d = dayOf(startMs);
+    return (d === todayStr() ? '' : fmtDay(d) + ', ') + clockOf(startMs) + ' – ' + clockOf(startMs + minutes * 60000);
+  }
+  function rewardSlot(r) { return r.starts_at && r.minutes ? slotText(new Date(r.starts_at).getTime(), r.minutes) : ''; }
+  // approved timed rewards from now until the end of today (and those that finished in the last hour)
+  function rewardsInUse() {
+    var now = Date.now(), t = todayStr();
+    return S.requests.filter(function (r) {
+      if (r.status !== 'approved' || !r.starts_at || !r.minutes) return false;
+      if (isKid() && r.member_id !== S.me.id) return false;
+      var st = new Date(r.starts_at).getTime(), en = st + r.minutes * 60000;
+      return en > now - 3600000 && dayOf(st) <= t;
+    }).sort(function (a, b) { return a.starts_at.localeCompare(b.starts_at); });
+  }
+  function inUseCards() {
+    if (!isKid() && !isAdult()) return '';
+    var list = rewardsInUse();
+    if (!list.length) return '';
+    var now = Date.now();
+    return '<h2>Rewards in use</h2><div class="stack">' + list.map(function (r) {
+      var kid = memberById(r.member_id), st = new Date(r.starts_at).getTime(), en = st + r.minutes * 60000;
+      var state = now < st ? 'Starts ' + clockOf(st) : now < en ? 'Now · ' + Math.max(1, Math.ceil((en - now) / 60000)) + ' min left' : 'Finished ' + clockOf(en);
+      var cls = now < st ? '' : now < en ? ' live' : ' calm';
+      return '<div class="card inuse' + cls + '">' + avatar(kid) + '<div class="body"><div class="t">' + esc(r.title) + '</div>' +
+        '<div class="m">' + (isKid() ? '' : esc(kid ? kid.display_name : '') + ' · ') + slotText(st, r.minutes) + '</div></div>' +
+        '<span class="usestate">' + state + '</span></div>';
+    }).join('') + '</div>';
+  }
+  // a kid's tick on a "parent checks this" chore that no parent has confirmed yet
+  function waitingCheck(c, ymd) { var tk = choreTick(c, ymd); return !!(c.needs_check && tk && tk.done && !tk.confirmed_by); }
+  function pendingAsks() { return S.requests.filter(function (r) { return r.status === 'pending'; }); }
+  function pendingChecks() {
+    var from = addDays(todayStr(), -7);
+    return S.choreDone.filter(function (d) {
+      var c = choreById(d.chore_id);
+      return c && c.needs_check && d.done && !d.confirmed_by && d.on_date >= from;
+    }).sort(function (a, b) { return a.on_date.localeCompare(b.on_date); });
+  }
+  function starPill(id) {
+    return '<button class="pill starpill" data-act="rewards" data-id="' + id + '" aria-label="' + starsOf(id) + ' stars. Open rewards">★ ' + starsOf(id) + '</button>';
+  }
+  function askSummary(pv, day, time) {
+    if (!day || !time) return 'Pick a day and a start time';
+    return slotText(remindBase(day, time).getTime(), pv.minutes);
+  }
+  function nextQuarter() {   // the next quarter hour, as "HH:MM" on the household clock
+    var ms = Math.ceil(Date.now() / 900000) * 900000;
+    return clockOf24(ms);
+  }
+  function clockOf24(ms) {
+    try { return new Date(ms).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: hhTz() }); }
+    catch (e) { var d = new Date(ms); return pad(d.getHours()) + ':' + pad(d.getMinutes()); }
+  }
+  function sendAsk(id, startsAt) {
+    if (!S.online) { toast('You need to be online to ask.'); return; }
+    sb.rpc('ask_reward', startsAt ? { p_privilege: id, p_starts_at: startsAt } : { p_privilege: id }).then(function (r) {
+      if (r.error) { toast(r.error.message); render(); return; }
+      S.sheet = S.sheet && S.sheet.type === 'ask' ? { type: 'rewards', member: S.me.id } : S.sheet;
+      toast('Asked! A parent will see it.');
+      refreshRequests();
+    });
+  }
+
+  // the kid's savings goal (pinned on this phone)
+  function goalCard() {
+    var g = isKid() && S.goal && privilegeById(S.goal);
+    if (!g) return '';
+    var bal = starsOf(S.me.id), pct = Math.min(100, Math.round(100 * bal / g.stars));
+    return '<button class="card goal" data-act="rewards" data-id="' + S.me.id + '"><span class="kbody"><span class="m">Saving for</span>' +
+      '<span class="kname">' + esc(g.title) + '</span><span class="m">' + Math.min(bal, g.stars) + ' of ' + g.stars + ' ★ · ' +
+      (bal >= g.stars ? 'you can ask for it now!' : (g.stars - bal) + ' to go') + '</span>' +
+      '<span class="bar-track thin"><span class="bar-fill" style="width:' + pct + '%"></span></span></span><span class="kgo" aria-hidden="true">›</span></button>';
+  }
+  // parents: kids asking for a reward
+  function askCards() {
+    if (!isAdult()) return '';
+    var asks = pendingAsks();
+    if (!asks.length) return '';
+    return '<h2>Reward requests</h2><div class="stack">' + asks.map(function (r) {
+      var kid = memberById(r.member_id), bal = starsOf(r.member_id), short = bal < r.stars;
+      return '<div class="card block ask"><div class="askline">' + avatar(kid) + '<div><b>' + esc(kid ? kid.display_name : 'A kid') + '</b> asks for <b>' + esc(r.title) + '</b>' +
+        '<div class="m">' + (r.starts_at ? '<b>' + rewardSlot(r) + '</b> · ' : '') + r.stars + ' ★ · has ' + bal + (short ? ' (not enough now)' : '') + '</div></div></div>' +
+        '<div class="row"><button class="btn" data-act="decide" data-id="' + r.id + '" data-v="1"' + (short ? ' disabled' : '') + '>Approve</button>' +
+        '<button class="btn white" data-act="decide" data-id="' + r.id + '" data-v="0">Not now</button></div></div>';
+    }).join('') + '</div>';
+  }
+  // parents: kids' ticks on "parent checks this" chores
+  function checkCards() {
+    if (!isAdult()) return '';
+    var list = pendingChecks();
+    if (!list.length) return '';
+    return '<h2>Waiting for your check</h2><div class="stack">' + list.map(function (d) {
+      var c = choreById(d.chore_id), kid = memberById(c.member_id || d.claimed_by || d.done_by);
+      return '<div class="card">' + avatar(kid) + '<div class="body"><div class="t">' + esc(c.title) + '</div><div class="m">' +
+        esc(kid ? kid.display_name : '') + ' · ' + (isMonthly(c) ? 'this month' : fmtDay(d.on_date)) + '</div></div>' +
+        '<div class="checkbtns"><button class="btn small-btn" data-act="check" data-id="' + d.id + '" data-v="1" aria-label="' + esc(c.title) + ': looks good">✓ Good</button>' +
+        '<button class="btn white small-btn" data-act="check" data-id="' + d.id + '" data-v="0">Send back</button></div></div>';
+    }).join('') + '</div>';
+  }
+
   // Parents only: how far each kid is with today's chores. Tap a kid to open their timetable.
   function kidsChoresCard() {
     if (!isAdult()) return '';
@@ -540,7 +710,7 @@
       var got = list.length - left.length;
       var sub = got + ' of ' + list.length + (left.length && left.length <= 2 ? ' · ' + left.map(function (c) { return esc(c.title); }).join(', ') + ' left' : '');
       return '<button class="kidrow" data-act="kid-chores" data-id="' + k.id + '" aria-label="' + esc(k.display_name) + ': ' + got + ' of ' + list.length + ' chores done. Open their timetable">' +
-        avatar(k) + '<span class="kbody"><span class="kname">' + esc(k.display_name) + '</span><span class="m">' + sub + '</span>' +
+        avatar(k) + '<span class="kbody"><span class="kname">' + esc(k.display_name) + ' <span class="kstars">★ ' + starsOf(k.id) + '</span></span><span class="m">' + sub + '</span>' +
         '<span class="bar-track thin"><span class="bar-fill" style="width:' + Math.round(100 * got / list.length) + '%"></span></span></span>' +
         (left.length ? '<span class="kgo" aria-hidden="true">›</span>' : '<span class="kdone">All done ✓</span>') + '</button>';
     }).join('');
@@ -706,7 +876,8 @@
     if (!done && !choreOn(c, ymd)) return '<span class="dot" aria-hidden="true">·</span>';
     if (ymd > t) return '<span class="tick future" aria-label="' + label + '"></span>';
     if (!canTick(c)) return '<span class="tick ro' + (done ? ' on' : '') + '" aria-label="' + label + '">' + (done ? '&#10003;' : '') + '</span>';
-    return '<button class="tick' + (done ? ' on' : '') + '" data-act="chore-tick" data-id="' + c.id + '" data-d="' + ymd + '" aria-label="' + label + '">' + (done ? '&#10003;' : '') + '</button>';
+    var wait = waitingCheck(c, ymd);
+    return '<button class="tick' + (done ? ' on' : '') + (wait ? ' wait' : '') + '" data-act="chore-tick" data-id="' + c.id + '" data-d="' + ymd + '" aria-label="' + label + (wait ? ', waiting for a parent to check' : '') + '">' + (done ? '&#10003;' : '') + '</button>';
   }
 
   function monthlyRow(c) {
@@ -718,7 +889,7 @@
       meta = describeRepeat(c) + (nm ? ' · next in ' + monthName(nm) : '');
     } else if (done) {
       var nx = nextActiveMonth(c, t, false);
-      meta = 'Done ' + fmtDate(localDateOf(tk.done_at)) + (!c.member_id && doer ? ' by ' + esc(doer.display_name) : '') + (nx ? ' · next in ' + monthName(nx) : '');
+      meta = 'Done ' + fmtDate(localDateOf(tk.done_at)) + (!c.member_id && doer ? ' by ' + esc(doer.display_name) : '') + (waitingCheck(c, t) ? ' · waiting for a parent to check' : '') + (nx ? ' · next in ' + monthName(nx) : '');
     } else {
       var when;
       if (c.month_week === 0) when = 'by ' + fmtDate(monthEnd(t));
@@ -784,16 +955,18 @@
     return isAdult() ? '<button class="btn wide" data-act="new-chore">+ Add a chore</button>' : '';
   }
   function choreCard(c, ymd) {
-    var done = isChoreDone(c, ymd);
+    var done = isChoreDone(c, ymd), wait = waitingCheck(c, ymd);
+    var meta = (c.due_time ? fmtTime(c.due_time) + ' · ' : '') + (!c.member_id ? 'Chore · you grabbed it' : isMonthly(c) ? 'Chore · this month' : 'Chore') +
+      (wait ? ' · waiting for a parent to check' : isKid() && !done ? ' · ' + starTag(c.member_id ? 1 : 2) : '');
     return '<div class="card' + (done ? ' done' : '') + '">' + avatar(memberById(c.member_id) || S.me) +
       '<div class="body" data-act="tab" data-tab="chores"><div class="t">' + esc(c.title) + '</div>' +
-      '<div class="m">' + (c.due_time ? fmtTime(c.due_time) + ' · ' : '') + (!c.member_id ? 'Chore · you grabbed it' : isMonthly(c) ? 'Chore · this month' : 'Chore') + '</div></div>' +
-      '<button class="chk' + (done ? ' on' : '') + '" data-act="chore-tick" data-id="' + c.id + '" data-d="' + ymd + '" aria-label="' + (done ? 'Mark not done' : 'Mark done') + '">' + (done ? '&#10003;' : '') + '</button></div>';
+      '<div class="m">' + meta + '</div></div>' +
+      '<button class="chk' + (done ? ' on' : '') + (wait ? ' wait' : '') + '" data-act="chore-tick" data-id="' + c.id + '" data-d="' + ymd + '" aria-label="' + (done ? 'Mark not done' : 'Mark done') + '">' + (done ? '&#10003;' : '') + '</button></div>';
   }
 
   function grabChoreCard(c) {
     return '<div class="card grab"><div class="body" data-act="tab" data-tab="chores"><div class="t">' + esc(c.title) + '</div>' +
-      '<div class="m">Chore · up for grabs' + (c.due_time ? ' · ' + fmtTime(c.due_time) : '') + (isMonthly(c) ? ' · this month' : '') + '</div></div>' +
+      '<div class="m">Chore · up for grabs' + (c.due_time ? ' · ' + fmtTime(c.due_time) : '') + (isMonthly(c) ? ' · this month' : '') + (isKid() ? ' · ' + starTag(2) : '') + '</div></div>' +
       '<button class="btn" data-act="chore-grab" data-id="' + c.id + '">Grab it</button></div>';
   }
 
@@ -919,7 +1092,7 @@
       var canEdit = adult || you;
       return '<div class="card">' + avatar(m) + '<div class="body"' + (canEdit ? ' data-act="edit-member" data-id="' + m.id + '"' : '') + '>' +
         '<div class="t">' + esc(m.display_name) + (you ? ' (you)' : '') + '</div>' +
-        '<div class="m">' + (m.role === 'adult' ? 'Parent' : 'Kid') + ' · ' + (m.user_id ? 'On their phone' : 'Not joined yet') + '</div></div>' +
+        '<div class="m">' + (m.role === 'adult' ? 'Parent' : 'Kid · ★ ' + starsOf(m.id)) + ' · ' + (m.user_id ? 'On their phone' : 'Not joined yet') + '</div></div>' +
         (adult && !you ? '<button class="btn white" data-act="invite" data-id="' + m.id + '">' + (m.user_id ? 'New code' : 'Join code') + '</button>' : '') + '</div>';
     }).join('') + '</div>';
     if (adult) h += '<button class="btn" data-act="add-member">+ Add a person</button>';
@@ -938,6 +1111,20 @@
       h += '<h2>Quick-add buttons</h2><div class="card block"><form data-form="common" class="stack">' +
         '<label class="field">Separate with commas<input name="common" maxlength="200" value="' + esc((S.hh.common_tasks || []).join(', ')) + '"></label>' +
         '<button class="btn">Save</button></form></div>';
+    }
+
+    if (adult) {
+      var ks = kidsList();
+      h += '<h2>Rewards</h2><p class="muted small">What kids can spend their stars on. They tap Ask for it; you approve.</p><div class="stack">' +
+        (S.privileges.length ? privilegesSorted().map(function (pv) {
+          return '<div class="card"><div class="body" data-act="edit-privilege" data-id="' + pv.id + '"><div class="t">' + esc(pv.title) + '</div>' +
+            '<div class="m">' + (pv.minutes ? lengthText(pv.minutes) + ' · ' : '') + pv.stars + ' ★ · tap to change</div></div></div>';
+        }).join('') : '<div class="empty">No rewards yet. Add the first one, like 30 min screen time for 10 stars.</div>') + '</div>' +
+        '<div class="row"><button class="btn white" data-act="new-privilege">+ Add a reward</button>' +
+        (ks.length ? '<button class="btn white" data-act="give-bonus">+ Give bonus stars</button>' : '') + '</div>' +
+        (ks.length ? '<div class="pills wrap">' + ks.map(function (k) {
+          return '<button class="pill white" data-act="rewards" data-id="' + k.id + '">' + esc(k.display_name) + ' · ★ ' + starsOf(k.id) + '</button>';
+        }).join('') + '</div>' : '');
     }
 
     if (adult && S.shops.length) {
@@ -1124,6 +1311,8 @@
         '<label class="field">What<input name="title" maxlength="80" required placeholder="e.g. Make your bed" value="' + esc(ch ? ch.title : '') + '"></label>' +
         '<div class="field">For' + peoplePicker(s.people, 'Anyone (up for grabs)') +
           (s.people.length > 1 ? '<span class="muted small">Each of the ' + s.people.length + ' gets it in their own timetable, with their own tick.</span>' : '') + '</div>' +
+        '<div class="field">Parent checks it<div class="pills">' + pickPills('chore-check', [[0, 'No'], [1, 'Yes']], s.check ? 1 : 0) + '</div>' +
+          '<span class="muted small">' + (s.check ? 'A kid&#39;s tick earns a star only after a parent taps ✓ Good.' : 'A kid&#39;s tick earns a star straight away.') + '</span></div>' +
         '<div class="field">How often<div class="pills">' + pickPills('chore-repeat', [['weekly', 'Weekly'], ['monthly', 'Monthly']], s.repeat) + '</div></div>' +
         (monthlySel ? '<div class="field">Which week<div class="pills wrap">' +
           pickPills('chore-week', [[1, '1st'], [2, '2nd'], [3, '3rd'], [4, '4th'], [5, 'Last'], [0, 'Any']], s.week) + '</div></div>' : '') +
@@ -1143,6 +1332,83 @@
             : 'It shows on Today on that day. Ticking it once covers the whole month.') + '</p>' +
         '<button class="btn">' + (ch ? 'Save' : 'Add') + '</button></form>' +
         (ch ? '<button class="btn danger" data-act="delete-chore" data-id="' + ch.id + '">Delete chore' + (groupOf(S.chores, ch).length > 1 ? ' for everyone' : '') + '</button>' : '');
+    } else if (s.type === 'rewards') {
+      var kid = memberById(s.member);
+      if (!kid) { S.sheet = null; return ''; }
+      var mine = S.me && kid.id === S.me.id, bal = starsOf(kid.id);
+      inner = '<h3>' + (mine ? 'Your stars' : esc(kid.display_name) + '&#39;s stars') + '</h3><div class="starbig">★ ' + bal + '</div>' +
+        (mine ? '<p class="muted small center">+1 for each chore or task you tick, +2 for a job you grab, +1 bonus for a perfect day.</p>' : '');
+      inner += '<h4>Rewards</h4><div class="stack">' + (S.privileges.length ? privilegesSorted().map(function (pv) {
+        var ask = S.requests.filter(function (r) { return r.member_id === kid.id && r.privilege_id === pv.id && r.status === 'pending'; })[0];
+        var right = '';
+        if (mine) {
+          right = ask ? '<span class="muted small">Asked' + (ask.starts_at ? ' for ' + rewardSlot(ask) : '') + ' · waiting</span><button class="link small" data-act="cancel-ask" data-id="' + ask.id + '">Cancel</button>'
+            : bal >= pv.stars ? '<button class="btn small-btn" data-act="ask-reward" data-id="' + pv.id + '">Ask for it</button>'
+              : '<span class="muted small">' + (pv.stars - bal) + ' to go</span>';
+          var on = S.goal === pv.id;
+          right = '<button class="pin' + (on ? ' on' : '') + '" data-act="pin-goal" data-id="' + pv.id + '" aria-pressed="' + on + '" aria-label="' + (on ? 'Stop saving for ' : 'Save for ') + esc(pv.title) + '">' + (on ? '★' : '☆') + '</button>' + right;
+        } else if (ask) right = '<span class="muted small">Asked</span>';
+        return '<div class="rrow"><div class="kbody"><span class="kname">' + esc(pv.title) + '</span><span class="m">' + (pv.minutes ? lengthText(pv.minutes) + ' · ' : '') + pv.stars + ' ★</span></div><div class="rright">' + right + '</div></div>';
+      }).join('') : '<div class="empty">' + (isAdult() ? 'No rewards yet. Add some in Family → Rewards.' : 'No rewards yet. Ask a parent to add some.') + '</div>') + '</div>';
+      if (mine && S.privileges.length) inner += '<p class="muted small">Tap ☆ to save for a reward. It shows on your Today.</p>';
+      if (isAdult()) inner += '<button class="btn white" data-act="give-bonus" data-id="' + kid.id + '">+ Give ' + esc(kid.display_name) + ' bonus stars</button>';
+      // recent history: earned, bonus, spent
+      var hist = [];
+      S.starEvents.forEach(function (e) { if (e.member_id === kid.id) hist.push({ at: e.created_at, text: esc(e.title), n: e.stars }); });
+      S.bonus.forEach(function (b) { if (b.member_id === kid.id) hist.push({ at: b.created_at, text: esc(b.reason) + (b.kind === 'manual' ? ' (bonus)' : ''), n: b.stars, bonus: b.kind === 'manual' ? b.id : null }); });
+      S.requests.forEach(function (r) {
+        if (r.member_id !== kid.id || r.status === 'pending') return;
+        hist.push({ at: r.decided_at || r.created_at, text: esc(r.title) + (r.starts_at ? ' · ' + rewardSlot(r) : '') + (r.status === 'declined' ? ' (not now)' : r.status === 'undone' ? ' (undone)' : ''), n: r.status === 'approved' ? -r.stars : 0, req: r.status === 'approved' ? r.id : null });
+      });
+      hist.sort(function (a, b) { return b.at.localeCompare(a.at); });
+      if (hist.length) {
+        inner += '<h4>Recent</h4><div class="hist">' + hist.slice(0, 15).map(function (x) {
+          var undo = isAdult() && x.req ? '<button class="link small" data-act="undo-reward" data-id="' + x.req + '">Undo</button>'
+            : isAdult() && x.bonus ? '<button class="link small" data-act="remove-bonus" data-id="' + x.bonus + '">Remove</button>' : '';
+          return '<div class="hrow"><span class="muted small">' + fmtDate(localDateOf(x.at)) + '</span><span class="htext">' + x.text + '</span>' + undo +
+            '<span class="hn' + (x.n < 0 ? ' minus' : '') + '">' + (x.n > 0 ? '+' + x.n : x.n < 0 ? '−' + -x.n : '') + '</span></div>';
+        }).join('') + '</div>';
+      }
+    } else if (s.type === 'ask') {
+      var ap = privilegeById(s.id);
+      if (!ap) { S.sheet = null; return ''; }
+      var tmr = addDays(todayStr(), 1);
+      inner = '<h3>When do you want to start?</h3><p><b>' + esc(ap.title) + '</b> · ' + lengthText(ap.minutes) + ' · ' + ap.stars + ' ★</p>' +
+        '<form class="stack" data-form="ask" autocomplete="off">' +
+        '<button type="button" class="btn white" data-act="ask-now">Now</button>' +
+        '<label class="field">Day<input type="date" id="ask-day" name="day" min="' + todayStr() + '" max="' + addDays(todayStr(), 14) + '" value="' + esc(s.day) + '"></label>' +
+        '<div class="pills"><button type="button" class="pill white" data-act="ask-day" data-v="' + todayStr() + '">Today</button>' +
+        '<button type="button" class="pill white" data-act="ask-day" data-v="' + tmr + '">Tomorrow</button></div>' +
+        '<label class="field">Start time<input type="time" name="time" required value="' + esc(s.time) + '"></label>' +
+        '<p class="repeat-sum ask-sum">' + askSummary(ap, s.day, s.time) + '</p>' +
+        '<button class="btn">Ask for it</button></form>';
+    } else if (s.type === 'privilege') {
+      var pv = s.id ? privilegeById(s.id) : null;
+      if (s.id && !pv) { S.sheet = null; return ''; }
+      inner = '<h3>' + (pv ? 'Change reward' : 'Add a reward') + '</h3><form class="stack" data-form="privilege" data-id="' + (pv ? pv.id : '') + '" autocomplete="off">' +
+        '<label class="field">Reward<input name="title" maxlength="60" required placeholder="e.g. 30 min screen time" value="' + esc(pv ? pv.title : '') + '"></label>' +
+        '<label class="field">Stars it costs<input name="stars" type="number" inputmode="numeric" min="1" max="999" required value="' + (pv ? pv.stars : '') + '" placeholder="e.g. 10"></label>' +
+        '<label class="field">How long (for things like screen time)<select name="minutes">' + LENGTHS.map(function (o) {
+          return '<option value="' + o[0] + '"' + (String((pv && pv.minutes) || '') === o[0] ? ' selected' : '') + '>' + o[1] + '</option>';
+        }).join('') + '</select></label>' +
+        '<p class="muted small hint">Timed rewards: the kid picks a start time when asking. It shows on Today with its start and finish, and their phone says when time is up.</p>' +
+        '<button class="btn">' + (pv ? 'Save' : 'Add') + '</button></form>' +
+        (pv ? '<button class="btn danger" data-act="delete-privilege" data-id="' + pv.id + '">Delete reward</button>' : '');
+    } else if (s.type === 'bonus') {
+      var ks2 = kidsList();
+      if (!ks2.length) { S.sheet = null; return ''; }
+      if (!memberById(s.member)) s.member = ks2[0].id;
+      inner = '<h3>Give bonus stars</h3><form class="stack" data-form="bonus" autocomplete="off">' +
+        (ks2.length > 1 ? '<div class="field">To<div class="pills wrap">' + ks2.map(function (k) {
+          var on = k.id === s.member;
+          return '<button type="button" class="pill' + (on ? ' sel' : ' white') + '" data-act="bonus-kid" data-v="' + k.id + '" aria-pressed="' + on + '">' + esc(k.display_name) + '</button>';
+        }).join('') + '</div></div>' : '<p>To <b>' + esc(ks2[0].display_name) + '</b></p>') +
+        '<div class="field">Stars<div class="pills">' + [1, 2, 3, 5, 10].map(function (n) {
+          var on = n === s.stars;
+          return '<button type="button" class="pill' + (on ? ' sel' : ' white') + '" data-act="bonus-stars" data-v="' + n + '" aria-pressed="' + on + '">+' + n + '</button>';
+        }).join('') + '</div></div>' +
+        '<label class="field">What for<input name="reason" maxlength="80" required placeholder="e.g. Helped Grandma"></label>' +
+        '<button class="btn">Give ★ ' + s.stars + '</button></form>';
     } else if (s.type === 'item') {
       var it = S.items.filter(function (i) { return i.id === s.id; })[0];
       if (!it) { S.sheet = null; return ''; }
@@ -1307,6 +1573,8 @@
       queue({ table: 'tasks', kind: 'update', id: id, patch: { status: x.status === 'done' ? 'open' : 'done' } });
     },
     'grab': function (el) {
+      var gx = S.tasks.filter(function (t) { return t.id === el.getAttribute('data-id'); })[0];
+      if (gx) gx.grabbed = true;
       queue({ table: 'tasks', kind: 'update', id: el.getAttribute('data-id'), patch: { assignee_id: S.me.id } });
       toast('It\'s yours!');
     },
@@ -1330,13 +1598,13 @@
     'new-chore': function () {
       if (!isAdult()) return;
       var who = choresWho();
-      S.sheet = { type: 'chore', people: who && who !== ANYONE ? [who] : [], days: [1, 2, 3, 4, 5, 6, 7], repeat: 'weekly', week: 1, every: 1 }; render();
+      S.sheet = { type: 'chore', people: who && who !== ANYONE ? [who] : [], days: [1, 2, 3, 4, 5, 6, 7], repeat: 'weekly', week: 1, every: 1, check: false }; render();
       var t = document.querySelector('form[data-form=chore] input[name=title]'); if (t) t.focus();
     },
     'edit-chore': function (el) {
       var c = choreById(el.getAttribute('data-id'));
       if (!c || !isAdult()) return;
-      S.sheet = { type: 'chore', id: c.id, days: c.days.slice(), repeat: c.repeat || 'weekly',
+      S.sheet = { type: 'chore', id: c.id, days: c.days.slice(), repeat: c.repeat || 'weekly', check: !!c.needs_check,
         people: groupOf(S.chores, c).map(function (g) { return g.member_id; }).filter(function (v) { return v; }),
         week: c.month_week == null ? 1 : c.month_week, every: c.every_months || 1 }; render();
     },
@@ -1370,6 +1638,77 @@
       queueMany(ids.map(function (id) { return { table: 'chores', kind: 'delete', id: id }; }));
       toast('Chore deleted.');
     },
+    'rewards': function (el) { S.sheet = { type: 'rewards', member: el.getAttribute('data-id') || (S.me && S.me.id) }; render(); },
+    'pin-goal': function (el) { var id = el.getAttribute('data-id'); S.goal = S.goal === id ? null : id; LS.set('goal', S.goal); render(); },
+    'ask-reward': function (el) {
+      var pv = privilegeById(el.getAttribute('data-id'));
+      if (!pv) return;
+      if (pv.minutes) { S.sheet = { type: 'ask', id: pv.id, day: todayStr(), time: nextQuarter() }; render(); return; }
+      el.disabled = true;
+      sendAsk(pv.id, null);
+    },
+    'ask-now': function () { sendAsk(S.sheet.id, new Date().toISOString()); },
+    'ask-day': function (el) { var d = document.getElementById('ask-day'); if (d) { d.value = el.getAttribute('data-v'); S.sheet.day = d.value; updateAskSum(); } },
+    'cancel-ask': function (el) {
+      if (!S.online) { toast('You need to be online for that.'); return; }
+      sb.from('star_requests').delete().eq('id', el.getAttribute('data-id')).then(function (r) {
+        if (r.error) toast(r.error.message); refreshRequests();
+      });
+    },
+    'decide': function (el) {
+      if (!S.online) { toast('You need to be online for that.'); return; }
+      var ok = el.getAttribute('data-v') === '1', id = el.getAttribute('data-id');
+      var rq = S.requests.filter(function (r) { return r.id === id; })[0], kid = rq && memberById(rq.member_id);
+      el.disabled = true;
+      sb.rpc('decide_reward', { p_request: id, p_approve: ok }).then(function (r) {
+        if (r.error) { toast(r.error.message); render(); return; }
+        if (rq) { rq.status = ok ? 'approved' : 'declined'; rq.decided_at = new Date().toISOString(); }
+        toast(ok ? 'Approved. ' + (kid ? kid.display_name + '\'s' : 'Their') + ' stars were taken off.' : 'Okay, not now.');
+        refreshRequests();
+      });
+    },
+    'undo-reward': function (el) {
+      var id = el.getAttribute('data-id');
+      if (S.sheet && S.sheet.confirm !== id) { S.sheet.confirm = id; el.textContent = 'Tap again to undo'; return; }
+      if (!S.online) { toast('You need to be online for that.'); return; }
+      sb.rpc('undo_reward', { p_request: id }).then(function (r) {
+        if (r.error) { toast(r.error.message); return; }
+        toast('Undone. The stars are back.'); refreshRequests();
+      });
+    },
+    'check': function (el) {
+      if (!S.online) { toast('You need to be online for that.'); return; }
+      var id = el.getAttribute('data-id'), ok = el.getAttribute('data-v') === '1';
+      sb.rpc('check_chore', { p_tick: id, p_ok: ok }).then(function (r) {
+        if (r.error) { toast(r.error.message); return; }
+        var d = S.choreDone.filter(function (x) { return x.id === id; })[0];
+        if (d) { if (ok) d.confirmed_by = S.me.id; else { d.done = false; d.done_by = null; d.done_at = null; } }
+        toast(ok ? 'Checked. Star given.' : 'Sent back to do again.');
+        saveCache(); render(); refreshStars();
+      });
+    },
+    'new-privilege': function () { if (isAdult()) { S.sheet = { type: 'privilege' }; render(); var t = document.querySelector('form[data-form=privilege] input[name=title]'); if (t) t.focus(); } },
+    'edit-privilege': function (el) { if (isAdult()) { S.sheet = { type: 'privilege', id: el.getAttribute('data-id') }; render(); } },
+    'delete-privilege': function (el) {
+      var pv = privilegeById(el.getAttribute('data-id'));
+      if (!pv) return;
+      if (S.sheet.confirm !== pv.id) { S.sheet.confirm = pv.id; el.textContent = 'Tap again to delete ' + pv.title; return; }
+      S.sheet = null;
+      if (S.goal === pv.id) { S.goal = null; LS.set('goal', null); }
+      queue({ table: 'privileges', kind: 'delete', id: pv.id });
+      toast('Reward deleted.');
+    },
+    'give-bonus': function (el) { if (isAdult()) { S.sheet = { type: 'bonus', member: el.getAttribute('data-id') || null, stars: 1 }; render(); } },
+    'bonus-kid': function (el) { S.sheet.member = el.getAttribute('data-v'); render(); },
+    'bonus-stars': function (el) { S.sheet.stars = Number(el.getAttribute('data-v')); render(); },
+    'remove-bonus': function (el) {
+      var id = el.getAttribute('data-id');
+      if (S.sheet && S.sheet.confirm !== id) { S.sheet.confirm = id; el.textContent = 'Tap again to remove'; return; }
+      queue({ table: 'star_bonus', kind: 'delete', id: id });
+      refreshStars();
+      toast('Bonus removed.');
+    },
+    'chore-check': function (el) { S.sheet.check = el.getAttribute('data-v') === '1'; render(); },
     'up-tab': function (el) { S.upTab = el.getAttribute('data-v'); LS.set('upTab', S.upTab); render(); },
     'task-kind': function (el) { S.sheet.kind = el.getAttribute('data-v'); render(); },
     'pick-person': function (el) {
@@ -1544,7 +1883,8 @@
       if (!days.length) { toast('Pick at least one day.'); return; }
       var monthly = S.sheet.repeat === 'monthly';
       var fields = { title: title, days: days, due_time: e.due_time.value || null,
-        repeat: monthly ? 'monthly' : 'weekly', month_week: monthly ? S.sheet.week : null, every_months: monthly ? S.sheet.every : 1 };
+        repeat: monthly ? 'monthly' : 'weekly', month_week: monthly ? S.sheet.week : null, every_months: monthly ? S.sheet.every : 1,
+        needs_check: !!S.sheet.check };
       var people = S.sheet.people.slice();
       var c = id ? choreById(id) : null;
       var copies = c ? groupOf(S.chores, c) : [];
@@ -1556,6 +1896,35 @@
       else if (people.indexOf(S.choresFor) < 0) S.choresFor = people[0];
       queueMany(syncGroup('chores', 'member_id', copies, people, fields));
       toast(id ? 'Saved.' : 'Chore added.');
+    },
+    'ask': function (f) {
+      var day = f.elements.day.value, time = f.elements.time.value;
+      if (!day || !time) { toast('Pick a day and a start time.'); return; }
+      var at = remindBase(day, time);
+      if (at.getTime() < Date.now() - 5 * 60000) { toast('That time has passed. Pick a later one, or tap Now.'); return; }
+      sendAsk(S.sheet.id, at.toISOString());
+    },
+    'privilege': function (f) {
+      var id = f.getAttribute('data-id');
+      var title = f.elements.title.value.trim().replace(/\s+/g, ' ');
+      var stars = Math.round(Number(f.elements.stars.value));
+      if (!title) return;
+      if (!(stars >= 1 && stars <= 999)) { toast('Stars: a number from 1 to 999.'); return; }
+      S.sheet = null;
+      var minutes = Number(f.elements.minutes.value) || null;
+      if (id) queue({ table: 'privileges', kind: 'update', id: id, patch: { title: title, stars: stars, minutes: minutes } });
+      else { var row = { id: uuid(), household_id: S.hh.id, title: title, stars: stars, minutes: minutes }; queue({ table: 'privileges', kind: 'insert', id: row.id, row: row }); }
+      toast(id ? 'Saved.' : 'Reward added.');
+    },
+    'bonus': function (f) {
+      var reason = f.elements.reason.value.trim();
+      if (!reason) return;
+      var kid = memberById(S.sheet.member), n = S.sheet.stars;
+      var row = { id: uuid(), household_id: S.hh.id, member_id: S.sheet.member, stars: n, reason: reason, kind: 'manual' };
+      S.sheet = null;
+      queue({ table: 'star_bonus', kind: 'insert', id: row.id, row: row });
+      refreshStars();
+      toast('Gave ' + (kid ? kid.display_name : 'them') + ' ' + n + ' ★.');
     },
     'item': function (f) {
       S.sheet = null;
@@ -1716,6 +2085,13 @@
     var fn = actions[el.getAttribute('data-act')];
     if (fn) { if (el.tagName === 'BUTTON') ev.preventDefault(); fn(el, ev); }
   });
+  function updateAskSum() {
+    var f = document.querySelector('form[data-form=ask]'), pv = S.sheet && S.sheet.type === 'ask' && privilegeById(S.sheet.id);
+    if (!f || !pv) return;
+    S.sheet.day = f.elements.day.value; S.sheet.time = f.elements.time.value;
+    var el = f.querySelector('.ask-sum'); if (el) el.textContent = askSummary(pv, S.sheet.day, S.sheet.time);
+  }
+  document.addEventListener('input', function (ev) { if (ev.target.closest && ev.target.closest('form[data-form=ask]')) updateAskSum(); });
   // Reminder choice in the task sheets: typing a time turns on "At the time" for a task that had
   // neither a time nor a reminder, unless the person already picked something themselves.
   document.addEventListener('change', function (ev) {

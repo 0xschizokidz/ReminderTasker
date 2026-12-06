@@ -8,6 +8,7 @@ Built family-first. Success means less reminding each other, fewer forgotten tas
 
 - **Today**: everyone's tasks for the day, a progress ring and a streak. Unassigned tasks are "up for grabs" and anyone can claim them. Overdue tasks sit quietly under "Earlier", with no red alarms.
 - **Upcoming**: reminders (things happening, like the dentist) and tasks (things to do by a date), each grouped by week and month, with an alert at the time or 1 hour, 1 day or 1 week before.
+- **Stars and rewards**: kids earn stars for what they tick (more for grabbed jobs, a bonus for a perfect day) and spend them on privileges the parents list; parents approve each request.
 - **More than one person**: give a task or chore to several people; each gets their own copy to tick.
 - **Chores**: parents set weekly chores on chosen days, or monthly ones (say, the first Saturday, or any day every 3 months). Each kid gets a Monday-to-Sunday timetable plus a "This month" list. Chores for "Anyone" are up for grabs. A missed day never blocks the next one, and "Perfect days" counts days with every chore done.
 - **Shopping**: one big card per shop (Watsons, MR DIY, the supermarket...) with its items inside, and one tap to tick off a whole shop. The list syncs between phones within seconds and keeps working offline.
@@ -36,7 +37,7 @@ web/                      the app (upload this folder as-is)
   config.js               public settings only (project URL, publishable key, VAPID public key)
 supabase/
   schema.sql              tables, triggers, functions, row-level security
-  update-01..06.sql       catch-up scripts for projects set up with an older schema
+  update-01..07.sql       catch-up scripts for projects set up with an older schema
   cron.sql                runs the reminder function every minute
   functions/send-reminders/index.ts
 tests/                    database security tests, browser test with a mock backend, push encryption tests

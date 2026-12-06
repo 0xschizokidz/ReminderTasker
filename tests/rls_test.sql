@@ -219,6 +219,74 @@ set role authenticated;
 select public.expect_error(format($$insert into chore_done(household_id,chore_id,on_date) values (%L,%L,current_date+1)$$, :'hh', :'cg'),'stranger cannot grab our chore');
 reset role;
 
+-- Stars and privileges
+reset role;
+select public.star_balance(:'kid') as b0 \gset
+select public.assert(:b0 > 0, 'kid starts with stars from earlier ticks');
+select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-00000000000a',false), set_config('request.jwt.claims','{"is_anonymous":false}',false);
+set role authenticated;
+insert into privileges(household_id,title,stars) values (:'hh',' Screen time ',3) returning id as pv \gset
+insert into privileges(household_id,title,stars) values (:'hh','Sleepover',999) returning id as pbig \gset
+insert into privileges(household_id,title,stars,minutes) values (:'hh','Screen hour',1,60) returning id as ptimed \gset
+select public.assert((select title from privileges where id=:'pv')='Screen time','reward title trimmed');
+insert into star_bonus(household_id,member_id,stars,reason,kind,on_date) values (:'hh',:'kid',2,'Helped Grandma','perfect',current_date) returning id as bn \gset
+select public.assert((select kind from star_bonus where id=:'bn')='manual' and (select on_date from star_bonus where id=:'bn') is null,'a parent bonus is always manual');
+select public.expect_error(format($$insert into star_bonus(household_id,member_id,stars,reason) values (%L,%L,2,'x')$$, :'hh', :'mum'),'stars are for kids only');
+select public.expect_error(format($$insert into star_bonus(household_id,member_id,stars,reason) values (%L,%L,60,'x')$$, :'hh', :'kid'),'bonus at most 50');
+-- up for grabs task, grabbed by the kid = 2 stars
+insert into tasks(household_id,title) values (:'hh','Sweep porch') returning id as tg \gset
+insert into chores(household_id,member_id,title,days,needs_check) values (:'hh',:'kid','Clean room','{1,2,3,4,5,6,7}',true) returning id as cn \gset
+reset role;
+select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-0000000000c2',false), set_config('request.jwt.claims','{"is_anonymous":true}',false);
+set role authenticated;
+select public.assert((select balance from public.star_totals(:'hh') where member_id=:'kid') = :b0 + 2,'bonus counts');
+select public.expect_error(format($$insert into privileges(household_id,title,stars) values (%L,'x',1)$$, :'hh'),'kid cannot add rewards');
+select public.expect_error(format($$insert into star_bonus(household_id,member_id,stars,reason) values (%L,%L,5,'x')$$, :'hh', :'kid'),'kid cannot give themselves stars');
+select public.expect_error(format($$select public.ask_reward(%L)$$, :'pbig'),'not enough stars');
+select public.ask_reward(:'pv') as rq \gset
+select public.expect_error(format($$select public.ask_reward(%L)$$, :'pv'),'only one request at a time per reward');
+select public.assert((select status from star_requests where id=:'rq')='pending' and (select stars from star_requests where id=:'rq')=3,'request saved with its price');
+select public.expect_error(format($$select public.decide_reward(%L,true)$$, :'rq'),'kid cannot approve');
+select public.expect_error(format($$update star_requests set status='approved' where id=%L$$, :'rq'),'kid cannot edit a request');
+select public.expect_error(format($$select public.ask_reward(%L)$$, :'ptimed'),'timed reward needs a start time');
+select public.expect_error(format($$select public.ask_reward(%L, now() + interval '30 days')$$, :'ptimed'),'start within 2 weeks');
+select public.ask_reward(:'ptimed', now() + interval '1 hour') as rqt \gset
+select public.assert((select minutes from star_requests where id=:'rqt')=60 and (select starts_at from star_requests where id=:'rqt') > now(),'timed request keeps start and length');
+delete from star_requests where id=:'rqt';
+select public.assert(not exists (select 1 from star_requests where id=:'rqt'),'kid cancels own pending request');
+update tasks set assignee_id=:'kid' where id=:'tg';
+update tasks set status='done' where id=:'tg';
+select public.assert((select stars from star_events where source='task' and source_id=:'tg')=2,'grabbed task earns 2');
+insert into chore_done(household_id,chore_id,on_date) values (:'hh',:'cn',current_date) returning id as dn \gset
+select public.assert((select confirmed_by from chore_done where id=:'dn') is null,'kid tick waits for a parent');
+select public.assert(not exists (select 1 from star_events where source='chore' and source_id=:'dn'),'no star until checked');
+select public.expect_error(format($$select public.check_chore(%L,true)$$, :'dn'),'kid cannot check their own chore');
+reset role;
+select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-00000000000a',false), set_config('request.jwt.claims','{"is_anonymous":false}',false);
+set role authenticated;
+select public.check_chore(:'dn', true);
+select public.assert((select confirmed_by from chore_done where id=:'dn')=:'mum'::uuid,'parent checked it');
+select public.assert((select stars from star_events where source='chore' and source_id=:'dn')=1,'checked chore earns');
+select public.check_chore(:'dn', false);
+select public.assert(not (select done from chore_done where id=:'dn') and not exists (select 1 from star_events where source='chore' and source_id=:'dn'),'sent back: unticked, star gone');
+select public.decide_reward(:'rq', true);
+select public.assert((select balance from public.star_totals(:'hh') where member_id=:'kid') = :b0 + 2 + 2 - 3,'approved reward spends stars');
+select public.expect_error(format($$select public.decide_reward(%L,false)$$, :'rq'),'answered once');
+select public.undo_reward(:'rq');
+select public.assert((select balance from public.star_totals(:'hh') where member_id=:'kid') = :b0 + 2 + 2,'undo gives the stars back');
+update tasks set status='open' where id=:'tg';
+select public.assert(not exists (select 1 from star_events where source='task' and source_id=:'tg'),'unticking takes the star back');
+update tasks set status='done' where id=:'tg';
+delete from tasks where id=:'tg';
+select public.assert(exists (select 1 from star_events where source='task' and source_id=:'tg'),'deleting a done task keeps the stars');
+delete from star_bonus where id=:'bn';
+select public.assert((select balance from public.star_totals(:'hh') where member_id=:'kid') = :b0 + 2,'parent removes a mistaken bonus');
+reset role;
+select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-0000000000ee',false), set_config('request.jwt.claims','{"is_anonymous":false}',false);
+set role authenticated;
+select public.assert((select count(*) from public.star_totals(:'hh'))=0 and (select count(*) from star_events)=0 and (select count(*) from privileges)=0,'stranger sees no stars');
+reset role;
+
 -- Dad signs in by email and joins
 select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-00000000000b',false), set_config('request.jwt.claims','{"is_anonymous":false}',false);
 set role authenticated;
