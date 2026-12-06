@@ -1,0 +1,7 @@
+# Netlify response headers (this file isn't served itself)
+# The app's manifest needs its proper type for "Add to Home Screen" to work everywhere.
+/manifest.webmanifest
+  Content-Type: application/manifest+json
+# Always check for a new service worker, so app updates reach phones quickly.
+/sw.js
+  Cache-Control: no-cache

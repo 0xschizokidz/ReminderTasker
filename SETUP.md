@@ -14,6 +14,7 @@ You'll need about 45 minutes, a laptop with Node.js 18 or later (only for making
 | `supabase/update-03.sql` | Gives the app access to its tables on a database set up before 6 Dec 2026. Skip it on a new project |
 | `supabase/update-04.sql` | Adds shopping lists per shop to a database set up before them. Skip it on a new project |
 | `supabase/update-05.sql` | Adds up-for-grabs and monthly chores to a database set up before them. Skip it on a new project |
+| `supabase/update-06.sql` | Adds reminders (apart from tasks), the shop order, more-than-one-person tasks and chores, and safer join codes to a database set up before them. Skip it on a new project |
 | `supabase/functions/send-reminders/index.ts` | The reminder job, which sends the notifications |
 | `supabase/cron.sql` | Runs the reminder job every minute |
 | `tools/push.js` | Makes notification keys and sends test pushes (the same tool as the notification test kit) |
@@ -36,7 +37,7 @@ Never put the private key, the CRON_SECRET or the Supabase `service_role` key in
 ## 1. Create the Supabase project
 1. Go to supabase.com and create a new project. Pick the **Southeast Asia (Singapore)** region, which is closest to Malaysia. Save the database password somewhere safe.
 2. Go to **SQL Editor → New query**. Paste all of `supabase/schema.sql` and click **Run**. You should see "Success".
-   *Already ran an older `schema.sql`?* Don't run it again. Instead paste `supabase/update-01.sql` into a new query and click **Run**, then do the same with `supabase/update-02.sql` then `supabase/update-03.sql`, then `supabase/update-04.sql`, then `supabase/update-05.sql`, then redeploy the reminder function (step 4) with the latest `index.ts`.
+   *Already ran an older `schema.sql`?* Don't run it again. Instead paste `supabase/update-01.sql` into a new query and click **Run**, then do the same with `supabase/update-02.sql` then `supabase/update-03.sql`, then `supabase/update-04.sql`, then `supabase/update-05.sql`, then `supabase/update-06.sql`, then redeploy the reminder function (step 4) with the latest `index.ts`.
 
 ## 2. Sign-in settings (Authentication)
 1. **Your own email sender (needed, and do it first).** Supabase's built-in sender only delivers to people on your Supabase account's team, and only 2 emails an hour. Your partner's sign-in code would never arrive. So connect an email account of your own:
@@ -88,7 +89,7 @@ About a minute later, run `select status_code, content from net._http_response o
 | # | Try this | Expected |
 |---|---|---|
 | 1 | Tap **+ Rubbish** on Today | Added in one tap, shows under Up for grabs |
-| 2 | Type a task, pick a person in the "For" row, then tap Add | Shows under Due today with their avatar |
+| 2 | Type a task, pick a person in the "For" row, then tap Add | Shows under Tasks today with their avatar |
 | 3 | Tap **Grab it** on another phone | Moves to that person on every phone within seconds |
 | 4 | Tick a task, then untick it | Ring and "x/y" update. One tap each way |
 | 5 | Two phones on Shopping: add items, then tick one | The other phone updates within seconds |
@@ -99,25 +100,36 @@ About a minute later, run `select status_code, content from net._http_response o
 | 8 | Set the morning summary to a time 2 minutes away (Family tab) | Each person with tasks today gets one summary. People with nothing get none |
 | 9 | Leave a task overdue | It moves to a calm "Earlier" list. No notification, no red |
 | 10 | On a kid's phone, open Family | Kids can't add people or change settings |
-| 11 | **Upcoming** tab: tap **+ Add something coming up**, choose **tomorrow**, a time **3 minutes from now**, and **Remind me: 1 day before** | It's listed under This week (or Next week) with "🔔 1 day before", and the notification arrives in about 3 minutes |
+| 11 | **Upcoming** tab, **Reminders**: tap **+ Add a reminder**, choose **tomorrow**, a time **3 minutes from now**, and **Remind me: 1 day before** | It's listed under This week (or Next week) with a bell and "🔔 1 day before", and every phone gets the notification in about 3 minutes |
+| 11b | Switch to **Tasks**, add one for Mum next week | It's listed under Tasks with Mum's initial and a tick circle. Reminders has no tick |
+| 11c | Add a reminder for **today** | It shows under **Happening today** on Today, and doesn't count in the day's progress |
 | 12 | Add something for a date already this week with **1 week before** | You're told that time has passed, and no reminder is set |
 | 13 | As a parent, **Chores** tab: pick a kid, tap **+ Add a chore**, choose some days, Add | It shows in the kid's weekly timetable on the right days, on every phone |
 | 14 | On the kid's phone, tick today's chore on **Today** (or in the timetable) | It turns green on every phone. The kid can't add or change chores, or tick someone else's |
 | 15 | Set the morning summary a few minutes ahead on a day the kid has chores | The kid's summary lists today's chores |
 | 15b | **Chores → + Add a chore**, For: **Anyone**, every day | It shows under **Up for grabs** on everyone's Today. When one person taps **Grab it**, it moves to their chores and leaves the others' Up for grabs |
 | 15c | Add a chore with **Monthly**, **Any**, every 3 months | It's listed under **This month** on the Chores tab with "by" the month's last day. Tick it: it shows "Done" and the next month it's due |
+| 15f | On a parent's **Today**, after a kid ticks a chore | **Kids' chores today** updates (e.g. 1 of 2); tapping the kid opens their timetable. Kids don't see this card |
+| 15e | Add a task (or chore) and pick **two people** under Who (For) | Each gets their own card or timetable row. When one ticks theirs, the other's stays open and says "with … ✓" |
+| 15d | As a parent on **Shopping**, hold a shop card until it lifts, drag it to the top and let go | It's first on every phone. On a kid's phone, holding a card does nothing |
 | 16 | **Family → Your theme**: pick a different theme on two phones | Each phone keeps its own look, also after closing and reopening the app |
 
 ## What I chose as defaults (tell me if you'd like them changed)
 - **Overdue tasks** sit under a collapsed **"Earlier"** link, in plain styling (FR-5).
+- **Reminders and tasks** (your call, 6 Dec 2026): Upcoming has a **Reminders | Tasks** switch. A reminder is something happening: it has a day, goes to the whole family, has nothing to tick, shows under **Happening today** on its day and then drops off. The morning summary starts with "Happening: …". Older items all count as tasks. The add sheet asks **Reminder or Task?** and you can switch an item later.
 - **Upcoming tab** (added at your request): everything dated after today, grouped as This week (to Sunday), Next week, then by month. Today keeps only a small "Coming up (n) →" link to it.
-- **Remind me** choices are: no reminder, at the time, 1 hour, 1 day or 1 week before. New upcoming items start on **1 day before**. If something has no time, its reminder comes at **9:00 AM**. If the chosen time has already passed, no reminder is set and the app says so.
+- **Remind me** choices are: no reminder, at the time, 1 hour, 1 day or 1 week before. New upcoming items start on **1 day before**. If something has no time, its reminder comes at **9:00 AM**. If the chosen time has already passed, no reminder is set and the app says so. Times are the household's time zone (Malaysia by default), even on a phone set to another zone.
+- **Small fixes** (6 Dec 2026): signing out with changes that haven't synced yet asks you to tap again first; join codes use a secure random source; a morning summary set late in the evening (up to 11:59 PM) still goes out; the app's Netlify settings file `web/_headers` serves the install manifest correctly; old test files `vapid.json`/`vapid2.json` were removed from the repo (they held throwaway test keys, not the real one).
 - When you add a time to a task that had no time and no reminder, **Remind me** switches to "At the time" (as before), unless you've already picked something.
 - **Streak** means days in a row on which the family finished at least one task.
 - **Stars** are not shown yet. You chose to start chores without them; the star values (FR-23) can be decided once you've seen the kids use it.
 - **Up-for-grabs chores** (your call, 6 Dec 2026): a chore for **Anyone** appears under Up for grabs on everyone's Today on its days. Grabbing it is for that day (or month) only; next time it's up for grabs again. It counts toward the perfect-days badge of whoever grabbed it.
 - **Monthly chores** (your call, 6 Dec 2026): **How often → Monthly** keeps the day buttons and adds **Which week** (1st, 2nd, 3rd, 4th, Last or Any) and **Every 1, 2, 3 or 6 months**. They're listed under **This month** on the Chores tab. Set-week chores show on Today on that day; **Any**-week chores show on Today in the month's last week until done. One tick covers the whole month. The morning summary follows the same rules.
 - **Shopping per shop** (your call, 6 Dec 2026; the original plan had one list): each shop (Watsons, MR DIY, ...) is a big card with its items as small rows, its own progress bar and a big tick that ticks off the whole shop (tap again to undo). Finished shops shrink to a slim card with **Clear**. Items without a shop go on the **Any shop** card. The add box's shop picker decides where new items go. Anyone can add a shop; parents rename or delete shops under Family, and deleting a shop moves its items to Any shop.
+- **Chores timetable** (your call, 6 Dec 2026): today sits in the middle column, with 3 days before and 3 after. The heading says "Today, Sun 6 Dec"; the arrows move a week at a time and **Back to today** returns.
+- **Today's sections** (your call, 6 Dec 2026), top to bottom: Happening today, Tasks today (the whole family's), Chores today (your own), then, on parents' phones only, **Kids' chores today**: each kid's progress ("2 of 3 · Piano practice left" or "All done ✓"); tap a kid to open their timetable. Then Up for grabs, Earlier and Coming up.
+- **More than one person** (your call, 6 Dec 2026): Who (tasks) and For (chores) let you pick several people. Each person gets their own copy with their own tick ("Mum · with Khayla ✓" shows who else has done theirs). Editing one copy changes them all; taking someone off removes their copy; **Delete** removes everyone's. Reminders and the morning summary go to each person for their own copy.
+- **Moving shops** (your call, 6 Dec 2026): a parent holds a shop card for about half a second until it lifts and is outlined, then drags it up or down and lets go. A quick swipe still just scrolls. The order is shared by the whole family. Shops still to visit follow it; finished and empty shops still move to the bottom. Other phones get a new Any shop position when the app is next opened or comes back online.
 - **No Mic button** (your call, 6 Dec 2026): the family won't use it. Anyone whose keyboard has a microphone can still speak into any box.
 - **Themes** (added at your request): Sunny (default), Midnight (black, clean), Rose (blush pink), Pixel (blocky game style) and Kawaii (pastel and cute). Each person picks one under **Family → Your theme**; it only changes that phone. Pixel and Kawaii are original designs in those styles, not copies of any game's or brand's characters or look.
 - **Bottom nav** shows Today, Chores, Upcoming, Shopping and Family. The shopping count is a small badge so five tabs fit.

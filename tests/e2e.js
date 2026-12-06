@@ -43,16 +43,25 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 
   // Upcoming tab: list, add with "1 day before", and a reminder time that has already passed
   await p.click('button[data-tab=upcoming].link'); await sleep(200);
+  console.log('upcoming reminders empty:', await p.textContent('.empty'));
+  await p.click('button[data-act=up-tab][data-v=tasks]'); await sleep(200);
   console.log('upcoming groups:', await p.$$eval('h2', e => e.map(x => x.textContent)));
   console.log('upcoming plumber meta:', await p.textContent('.card:has-text("Call the plumber") .m'));
   await p.click('button[data-act=new-task]'); await sleep(200);
   console.log('new form default remind:', await p.inputValue('form[data-form=new-task] select[name=remind]'));
+  console.log('on Tasks, new sheet is a task with Who:', await p.textContent('.sheet h3'), !!(await p.$('form[data-form=new-task] button[data-act=pick-person]')));
   await p.fill('form[data-form=new-task] input[name=title]', 'Dentist for Khayla');
+  await p.click('button[data-act=task-kind][data-v=reminder]'); await sleep(150);
+  console.log('switched to reminder:', await p.textContent('.sheet h3'), '| Who shown:', !!(await p.$('form[data-form=new-task] button[data-act=pick-person]')),
+    '| title kept:', await p.inputValue('form[data-form=new-task] input[name=title]'));
   await p.click('form[data-form=new-task] button[data-act=set-day]:has-text("In a week")');
   await p.fill('form[data-form=new-task] input[name=due_time]', '15:30');
   await p.screenshot({ path: 'shot-5-new-upcoming.png' });
   await p.click('form[data-form=new-task] button:has-text("Add")'); await sleep(300);
   console.log('toast:', await p.textContent('#toast'));
+  console.log('now on reminders:', await p.textContent('.seg button.on'), '| cards:', await p.$$eval('.card .t', e => e.map(x => x.textContent)),
+    '| tick on reminder:', !!(await p.$('.card.reminder .chk')));
+  await p.click('button[data-act=up-tab][data-v=tasks]'); await sleep(200);
   await p.click('button[data-act=new-task]'); await sleep(200);
   await p.fill('form[data-form=new-task] input[name=title]', 'Return library books');
   await p.selectOption('form[data-form=new-task] select[name=remind]', '10080');
@@ -64,11 +73,32 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
   const lib = db2.tasks.find(t => t.title === 'Return library books');
   const want = new Date(new Date(den.due_on + 'T15:30') - 864e5).toISOString();
   console.log('dentist remind 1 day before:', den.remind_at === want, '| library remind:', lib.remind_at);
+  console.log('is_reminder dentist/library:', den.is_reminder, lib.is_reminder, '| dentist assignee:', den.assignee_id);
   console.log('upcoming cards:', await p.$$eval('.card .t', e => e.map(x => x.textContent)));
   await p.click('.card:has-text("Call the plumber") .body'); await sleep(200);
   console.log('edit plumber remind choice:', await p.inputValue('form[data-form=task] select[name=remind]'));
   await p.click('.sheet button:has-text("Close")');
   await p.screenshot({ path: 'shot-6-upcoming.png', fullPage: true });
+  // a reminder for today shows under "Happening today" with no tick, and isn't counted as a task
+  await p.click('button[data-act=up-tab][data-v=reminders]'); await sleep(150);
+  await p.click('button[data-act=new-task]'); await sleep(150);
+  await p.fill('form[data-form=new-task] input[name=title]', 'School trip');
+  await p.evaluate(() => { document.getElementById('due-date').min = ''; });
+  await p.click('form[data-form=new-task] button[data-act=set-day]:has-text("Tomorrow")');
+  await p.click('form[data-form=new-task] button:has-text("Add")'); await sleep(300);
+  await p.click('.card.reminder:has-text("School trip") .body'); await sleep(150);
+  console.log('edit reminder sheet:', await p.textContent('.sheet h3'), '| Mark done shown:', !!(await p.$('.sheet button:has-text("Mark done")')));
+  await p.click('.sheet button[data-act=set-day]:has-text("Today")');
+  await p.click('form[data-form=task] button:has-text("Save")'); await sleep(300);
+  await p.click('button[data-tab=today]'); await sleep(200);
+  console.log('today headings:', await p.$$eval('h2', e => e.map(x => x.textContent)));
+  console.log('happening today:', await p.$$eval('.card.reminder .t', e => e.map(x => x.textContent)), '| progress:', await p.textContent('.progress .head2'));
+  await p.screenshot({ path: 'shot-6b-today-reminder.png', fullPage: true });
+  // turn the reminder back into a task: Who comes back
+  await p.click('.card.reminder:has-text("School trip") .body'); await sleep(150);
+  await p.click('button[data-act=task-kind][data-v=task]'); await sleep(150);
+  console.log('back to task, Who shown:', !!(await p.$('form[data-form=task] button[data-act=pick-person]')));
+  await p.click('.sheet button:has-text("Close")');
 
   // second phone (same account) for live updates
   const p2 = await ctx.newPage(); p2.on('pageerror', e => errs.push('p2 ' + e.message));
@@ -86,6 +116,11 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
   await p.click('.irow:has-text("Milk") .itick'); await sleep(300);
   console.log('offline banner:', await p.textContent('.banner'));
   await p.screenshot({ path: 'shot-2-shopping-offline.png' });
+  // signing out with an unsaved change asks first
+  await p.click('button[data-tab=family]'); await sleep(150);
+  await p.click('button[data-act=sign-out]'); await sleep(200);
+  console.log('offline sign-out:', await p.textContent('button[data-act=sign-out]'), '| still signed in:', !!(await p.$('nav')), '| toast:', await p.textContent('#toast'));
+  await p.click('button[data-tab=shopping]'); await sleep(150);
   await ctx.setOffline(false); await p.evaluate(() => window.dispatchEvent(new Event('online'))); await sleep(1200);
   console.log('after reconnect, phone 2 trolley:', await p2.textContent('.shopcard.any .sinfo .small'), '| outbox:', await p.evaluate(() => localStorage.getItem('fam.outbox')));
   await p.screenshot({ path: 'shot-2b-shopping.png' });
@@ -109,6 +144,34 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
   await p.click('.shopcard:has-text("Watsons") button[data-act=clear-shop]'); await sleep(300);
   console.log('Watsons after clear:', await p.$$eval('.shopcard:has-text("Watsons") .inm', e => e.map(x => x.textContent)));
   await p.screenshot({ path: 'shot-9-shops.png', fullPage: true });
+  // Arrange: put MR DIY first and Any shop second, seen on both phones
+  await p.click('button[data-act=new-shop]'); await sleep(200);
+  await p.click('form[data-form=shop] button[data-act=shop-suggest]:has-text("MR DIY")');
+  await p.click('form[data-form=shop] button:has-text("Add shop")'); await sleep(300);
+  await p.fill('#add-item', 'Batteries'); await p.press('#add-item', 'Enter'); await sleep(300);
+  const cardOrder = pg => pg.$$eval('.shopcard:not(.slim) .shophead .sname', e => e.map(x => x.textContent.trim()));
+  console.log('order before arrange:', await cardOrder(p));
+  // hold MR DIY (half a second), drag it above Watsons, let go
+  const dragCard = async (name, toName, hold = 600) => {
+    const a = await p.$('#shopcards > .shopcard[data-shop]:has-text("' + name + '")'); const b = await p.$('#shopcards > .shopcard:has-text("' + toName + '")');
+    const ra = await a.boundingBox(), rb = await b.boundingBox();
+    await p.mouse.move(ra.x + 60, ra.y + 20); await p.mouse.down(); await sleep(hold);
+    const lifted = await a.evaluate(e => e.classList.contains('lifted'));
+    for (let k = 1; k <= 12; k++) { await p.mouse.move(ra.x + 60, ra.y + 20 + (rb.y - 10 - ra.y) * k / 12); await sleep(30); }
+    if (name === 'MR DIY') await p.screenshot({ path: 'shot-9b-drag.png' });
+    await p.mouse.up(); await sleep(400);
+    return lifted;
+  };
+  console.log('hint shown:', !!(await p.$('text=Hold a shop to move it')));
+  console.log('lifted after hold:', await dragCard('MR DIY', 'Watsons'));
+  console.log('order after drag:', await cardOrder(p), '| no sheet opened:', !(await p.$('.sheet')), '| tick unchanged:', await p.textContent('.shopcard:has-text("MR DIY") .sinfo .small'));
+  // a quick tap-and-drag (no hold) doesn't move anything
+  await dragCard('Any shop', 'MR DIY', 50);
+  console.log('order after a quick swipe:', await cardOrder(p));
+  await dragCard('Any shop', 'Watsons');
+  console.log('order after drags:', await cardOrder(p));
+  await p2.reload(); await sleep(800); await p2.click('button[data-tab=shopping]'); await sleep(200);
+  console.log('phone 2 order:', await cardOrder(p2));
 
   // Family: add kid, get code
   await p.click('button[data-tab=family]'); await sleep(200);
@@ -123,6 +186,36 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
   await p.click('button[data-act=delete-shop]'); await p.click('button[data-act=delete-shop]'); await sleep(400);
   await p.click('button[data-tab=shopping]'); await sleep(200);
   console.log('after deleting Watsons, Any shop has:', await p.$$eval('.shopcard.any .inm', e => e.map(x => x.textContent)));
+  // More than one person: a task for Mum and Khayla, each ticks their own
+  await p.click('button[data-tab=upcoming]'); await sleep(150);
+  await p.click('button[data-act=up-tab][data-v=tasks]'); await sleep(150);
+  await p.click('button[data-act=new-task]'); await sleep(150);
+  await p.fill('form[data-form=new-task] input[name=title]', 'Clean the garage');
+  await p.click('form[data-form=new-task] button[data-act=set-day]:has-text("In a week")');
+  await p.click('form[data-form=new-task] button[data-act=pick-person]:has-text("Mum")'); await sleep(100);
+  await p.click('form[data-form=new-task] button[data-act=pick-person]:has-text("Khayla")'); await sleep(100);
+  console.log('two picked:', await p.$$eval('form[data-form=new-task] button[data-act=pick-person].sel', e => e.map(x => x.textContent)), '|', await p.textContent('form[data-form=new-task] .field:has(button[data-act=pick-person]) .small'));
+  await p.click('form[data-form=new-task] button:has-text("Add")'); await sleep(500);
+  const garage = () => p.evaluate(() => JSON.parse(localStorage.getItem('mockdb')).tasks.filter(t => t.title.startsWith('Clean the garage')));
+  let g = await garage();
+  console.log('garage copies:', g.length, '| same group:', g[0].group_id && g[0].group_id === g[1].group_id);
+  console.log('garage cards:', await p.$$eval('.card:has-text("Clean the garage") .m', e => e.map(x => x.textContent)));
+  await p.click('.card:has-text("Clean the garage"):has-text("with Khayla") .chk'); await sleep(400);
+  g = await garage();
+  console.log('after Mum ticks hers:', g.map(t => t.status).sort(), '| Khayla card says:', await p.textContent('.card:has-text("Clean the garage"):has-text("with Mum") .m'));
+  await p.click('.card:has-text("Clean the garage"):has-text("with Mum") .body'); await sleep(150);
+  console.log('edit shows both:', await p.$$eval('form[data-form=task] button[data-act=pick-person].sel', e => e.map(x => x.textContent)));
+  await p.fill('form[data-form=task] input[name=title]', 'Clean the garage and shed');
+  await p.click('form[data-form=task] button:has-text("Save")'); await sleep(500);
+  g = await garage();
+  console.log('rename reaches both:', g.map(t => t.title));
+  await p.click('.card:has-text("Clean the garage") .body >> nth=0'); await sleep(150);
+  await p.click('form[data-form=task] button[data-act=pick-person]:has-text("Khayla")'); await sleep(100);
+  await p.click('form[data-form=task] button:has-text("Save")'); await sleep(500);
+  g = await garage();
+  console.log('Khayla taken off:', g.length, (await p.$$eval('.card:has-text("Clean the garage") .m', e => e.map(x => x.textContent))));
+  await p.click('.card:has-text("Clean the garage") .body'); await sleep(150);
+  await p.click('.sheet button[data-act=delete-task]'); await sleep(400);
   await p.click('button[data-tab=family]'); await sleep(200);
   // Chores: Mum sets two repeating chores for Khayla
   const todayName = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][new Date().getDay()];
@@ -143,14 +236,36 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
   await p.click('.tt tr:has-text("Piano practice") td.name'); await sleep(200);
   console.log('edit sheet days on:', await p.$$eval('form[data-form=chore] button[data-act=chore-day].sel', e => e.length));
   await p.click('.sheet button:has-text("Close")');
+  // a chore for Khayla and Mum: each gets their own copy and tick
+  await p.click('button[data-act=new-chore]'); await sleep(200);
+  await p.fill('form[data-form=chore] input[name=title]', 'Water plants');
+  await p.click('form[data-form=chore] button[data-act=pick-person]:has-text("Mum")'); await sleep(100);
+  console.log('chore for two:', await p.$$eval('form[data-form=chore] button[data-act=pick-person].sel', e => e.map(x => x.textContent)));
+  await p.click('form[data-form=chore] button:has-text("Add")'); await sleep(400);
+  const rowsOf = async who => { await p.click('button[data-act=chores-for]:has-text("' + who + '")'); await sleep(150); return p.$$eval('.tt td.name', e => e.map(x => x.textContent)); };
+  console.log('Khayla rows:', await rowsOf('Khayla'), '| Mum rows:', await rowsOf('Mum'));
+  await p.click('.tt tr:has-text("Water plants") td.today button'); await sleep(300);
+  const mumTick = await p.$eval('.tt tr:has-text("Water plants") td.today button', e => e.className);
+  const kRows = await rowsOf('Khayla');
+  const kTick = await p.$eval('.tt tr:has-text("Water plants") td.today button', e => e.className);
+  console.log('Mum ticked hers:', mumTick, "| Khayla's still:", kTick, kRows.length);
+  await p.click('.tt tr:has-text("Water plants") td.name'); await sleep(150);
+  await p.fill('form[data-form=chore] input[name=title]', 'Water the plants');
+  await p.click('form[data-form=chore] button:has-text("Save")'); await sleep(400);
+  console.log('rename both:', await p.evaluate(() => JSON.parse(localStorage.getItem('mockdb')).chores.filter(c => c.title.startsWith('Water')).map(c => c.title)));
+  await p.click('.tt tr:has-text("Water the plants") td.name'); await sleep(150);
+  console.log('delete label:', await p.textContent('.sheet button[data-act=delete-chore]'));
+  await p.click('.sheet button[data-act=delete-chore]'); await p.click('.sheet button[data-act=delete-chore]'); await sleep(400);
+  console.log('both copies gone:', await p.evaluate(() => JSON.parse(localStorage.getItem('mockdb')).chores.filter(c => c.title.startsWith('Water')).length), '| Mum rows:', await rowsOf('Mum'));
+  await rowsOf('Khayla');
   // Up for grabs (weekly, every day) and monthly chores
   await p.click('button[data-act=new-chore]'); await sleep(200);
   await p.fill('form[data-form=chore] input[name=title]', 'Wash car');
-  await p.selectOption('form[data-form=chore] select[name=member]', '');
+  await p.click('form[data-form=chore] button[data-act=pick-person][data-v=""]'); await sleep(100);
   await p.click('form[data-form=chore] button:has-text("Add")'); await sleep(300);
   await p.click('button[data-act=new-chore]'); await sleep(200);
   await p.fill('form[data-form=chore] input[name=title]', 'Clean aircond filter');
-  await p.selectOption('form[data-form=chore] select[name=member]', '');
+  await p.click('form[data-form=chore] button[data-act=pick-person][data-v=""]'); await sleep(100);
   await p.click('button[data-act=chore-repeat][data-v=monthly]'); await sleep(100);
   console.log('monthly sheet keeps days:', (await p.$$('form[data-form=chore] button[data-act=chore-day]')).length, '| default:', await p.textContent('form[data-form=chore] .repeat-sum'));
   await p.click('button[data-act=chore-week][data-v="0"]'); await sleep(100);
@@ -170,6 +285,13 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
   await p.click('form[data-form=chore] button:has-text("Add")'); await sleep(300);
   console.log('Khayla this month:', await p.$$eval('.mrow .t', e => e.map(x => x.textContent)), await p.$$eval('.mrow .m', e => e.map(x => x.textContent)));
   await p.screenshot({ path: 'shot-7-chores-parent.png', fullPage: true });
+  // Parent's Today: sections in order, and Kids' chores today
+  await p.click('button[data-tab=today]'); await sleep(200);
+  console.log('parent today headings:', await p.$$eval('h2', e => e.map(x => x.textContent)));
+  console.log('kids card:', await p.$$eval('.kidrow', e => e.map(x => x.textContent.replace(/\s+/g, ' ').trim())));
+  await p.screenshot({ path: 'shot-7b-parent-today.png', fullPage: true });
+  await p.click('.kidrow:has-text("Khayla")'); await sleep(200);
+  console.log('tap opens:', await p.textContent('nav button.on, nav button[aria-current=page]').catch(() => '?'), '| for:', await p.textContent('button[data-act=chores-for].sel, button[data-act=chores-for][aria-pressed=true]').catch(() => '?'));
   await p.click('button[data-tab=family]'); await sleep(200);
   // Kid joins on page 2 after sign out of p1 (same storage): simulate new device
   await p2.close();
@@ -177,8 +299,9 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
   await p.click('text=I have a join code'); await p.fill('input[name=code]', 'kids 2345'); await p.click('button:has-text("Join")'); await sleep(900);
   console.log('kid header:', await p.textContent('h1'));
   console.log('kid sees tasks:', await p.$$eval('.card .t', e => e.map(x => x.textContent)));
+  console.log('kid sees kids card:', !!(await p.$('.kidrow')));
   await p.click('button[data-tab=family]'); await sleep(200);
-  console.log('kid sees add-person button:', !!(await p.$('text=+ Add a person')), '| summary form:', !!(await p.$('form[data-form=summary]')), '| shop settings:', !!(await p.$('[data-act=edit-shop]')));
+  console.log('kid sees add-person button:', !!(await p.$('text=+ Add a person')), '| summary form:', !!(await p.$('form[data-form=summary]')), '| shop settings:', !!(await p.$('[data-act=edit-shop]')), '| drag hint:', await (async () => { await p.click('button[data-tab=shopping]'); await sleep(150); const a = !!(await p.$('text=Hold a shop to move it')); await p.click('button[data-tab=family]'); await sleep(150); return a; })());
   // Kid: today's chores on Today, tick one, timetable is read-only for editing
   await p.click('button[data-tab=today]'); await sleep(200);
   console.log('kid chores today:', await p.$$eval('h2:has-text("Chores today") + .stack .t', e => e.map(x => x.textContent)));

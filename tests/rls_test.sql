@@ -18,6 +18,8 @@ select id as mum from members where display_name='Mum' \gset
 select public.assert((select managed_by from members where id=:'kid') = :'mum'::uuid, 'kid managed by mum');
 select public.create_invite(:'kid') as kidcode \gset
 select public.create_invite(:'dad') as dadcode \gset
+select public.assert(:'kidcode' ~ '^[A-HJ-NP-Z2-9]{8}$' and :'dadcode' ~ '^[A-HJ-NP-Z2-9]{8}$', 'join codes: 8 letters from the safe alphabet');
+select public.assert(:'kidcode' <> :'dadcode', 'join codes differ');
 \echo kid code :kidcode
 -- tasks
 insert into tasks(household_id,title,assignee_id,due_on) values (:'hh','Rubbish',:'kid',current_date) returning id as t1 \gset
@@ -27,6 +29,14 @@ update tasks set status='done' where id=:'t1';
 select public.assert((select done_by from tasks where id=:'t1') = :'mum'::uuid and (select done_at from tasks where id=:'t1') is not null, 'done stamped');
 update tasks set status='open' where id=:'t1';
 select public.assert((select done_at from tasks where id=:'t1') is null, 'undo clears done');
+-- reminders: a day, nobody assigned, never ticked
+insert into tasks(household_id,title,due_on,is_reminder) values (:'hh','Dentist',current_date+1,true) returning id as r1 \gset
+select public.assert((select is_reminder from tasks where id=:'r1'), 'reminder saved');
+select public.assert(not (select is_reminder from tasks where id=:'t1'), 'tasks default to not a reminder');
+select public.expect_error(format($$insert into tasks(household_id,title,is_reminder) values (%L,'no day',true)$$, :'hh'),'reminder needs a day');
+select public.expect_error(format($$insert into tasks(household_id,title,due_on,is_reminder,assignee_id) values (%L,'x',current_date,true,%L)$$, :'hh', :'kid'),'reminder has nobody assigned');
+select public.expect_error(format($$update tasks set status='done' where id=%L$$, :'r1'),'reminder cannot be ticked');
+delete from tasks where id=:'r1';
 insert into shopping_items(household_id,name) values (:'hh','Milk') returning id as s1 \gset
 update shopping_items set checked=true where id=:'s1';
 select public.assert((select checked_by from shopping_items where id=:'s1') = :'mum'::uuid,'checked_by');
@@ -158,8 +168,11 @@ select public.assert((select count(*) from shops)=1,'kid sees family shops');
 insert into shops(household_id,name) values (:'hh','MR DIY') returning id as shop2 \gset
 update shops set name='Kid shop' where id=:'shop1';   -- 0 rows: only parents rename
 delete from shops where id=:'shop1';                  -- 0 rows: only parents delete
+update shops set position=5 where id=:'shop1';        -- 0 rows: only parents arrange
+update households set any_shop_pos=0 where id=:'hh';  -- 0 rows: only parents arrange
 reset role;
 select public.assert((select name from shops where id=:'shop1')='Watsons','kid could not rename or delete shop');
+select public.assert((select position from shops where id=:'shop1') is null and (select any_shop_pos from households where id=:'hh') is null,'kid could not arrange shops');
 select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-0000000000ee',false), set_config('request.jwt.claims','{"is_anonymous":false}',false);
 set role authenticated;
 select public.assert((select count(*) from shops)=0,'stranger sees no shops');
@@ -168,6 +181,12 @@ reset role;
 select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-00000000000a',false), set_config('request.jwt.claims','{"is_anonymous":false}',false);
 set role authenticated;
 update shops set name='Watsons Mid Valley' where id=:'shop1';
+update shops set position=1 where id=:'shop1';
+update households set any_shop_pos=0 where id=:'hh';
+reset role;
+select public.assert((select position from shops where id=:'shop1')=1 and (select any_shop_pos from households where id=:'hh')=0,'parent arranges shops');
+select public.expect_error(format($$update shops set position=-1 where id=%L$$, :'shop1'),'position cannot be negative');
+set role authenticated;
 select public.assert((select name from shops where id=:'shop1')='Watsons Mid Valley','parent renames shop');
 delete from shops where id=:'shop1';
 select public.assert((select shop_id from shopping_items where id=:'si1') is null,'deleting a shop moves its items to any shop');

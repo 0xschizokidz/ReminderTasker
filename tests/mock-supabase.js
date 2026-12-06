@@ -77,6 +77,10 @@
           var gone = out.map(function (x) { return x.id; });
           db.shopping_items.forEach(function (it) { if (gone.indexOf(it.shop_id) >= 0) { it.shop_id = null; emit('shopping_items', { eventType: 'UPDATE', new: it, old: { id: it.id } }); } });
         }
+        if (self.t === 'chores' && db.chore_done) {   // like the real foreign key: a chore's ticks go with it
+          var goneC = out.map(function (x) { return x.id; });
+          db.chore_done = db.chore_done.filter(function (d) { return goneC.indexOf(d.chore_id) < 0; });
+        }
         save(db); out.forEach(function (x) { emit(self.t, { eventType: 'DELETE', new: {}, old: { id: x.id } }); });
       }
       if (self.op !== 'select' && !self.ret) return { data: null, error: null };

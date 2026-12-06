@@ -9,5 +9,6 @@ node_modules/
 tests/webtest/
 tests/.webpush_extract.mjs
 tests/vapid*.json
+/vapid*.json
 *.png.tmp
 .DS_Store

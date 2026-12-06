@@ -119,6 +119,13 @@ h2 { margin: 6px 0 0; font-family: var(--font-head); font-size: 14px; font-weigh
 
 .av { width: 40px; height: 40px; flex: none; border-radius: 50%; border: var(--bw) solid var(--line); color: var(--av-ink); display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 16px; }
 .av.anyone { background: var(--grab-bg); color: var(--ink); border-style: dashed; }
+.av.bell { background: var(--today-bg); font-size: 18px; }
+/* Upcoming: Reminders | Tasks switch */
+.seg { display: flex; gap: 4px; padding: 4px; margin: 0 0 6px; background: var(--surface); border: var(--bw) solid var(--line); border-radius: 999px; }
+.seg button { flex: 1; min-height: 40px; border: 0; border-radius: 999px; background: transparent; color: var(--ink); font: inherit; font-weight: 700; font-size: 15px; cursor: pointer; }
+.seg button.on { background: var(--sel-bg); color: var(--sel-fg); }
+.seg .n { font-weight: 500; }
+[data-theme="pixel"] .seg, [data-theme="pixel"] .seg button { border-radius: 0; }
 .chk { width: 44px; height: 44px; flex: none; border-radius: var(--r-chk); border: calc(var(--bw) + 1px) solid var(--line); background: var(--surface); padding: 0; font-weight: 700; font-size: 20px; line-height: 1; cursor: pointer; }
 .chk.on { background: var(--success); color: var(--on-success); border-color: var(--success); }
 
@@ -193,6 +200,15 @@ button.pill { cursor: pointer; min-height: 40px; }
 .sinfo .small { margin: 2px 0 6px; }
 .sname { font-family: var(--font-head); font-size: 22px; font-weight: var(--w-head); line-height: 1.15; overflow-wrap: anywhere; }
 .bar-track.thin { height: 10px; }
+/* Today, parents: Kids' chores today */
+.card.kids { padding: 4px 12px; }
+.kidrow { display: flex; align-items: center; gap: 12px; width: 100%; padding: 10px 0; background: none; border: 0; border-top: 1.5px dashed var(--dot); color: var(--ink); font: inherit; text-align: left; cursor: pointer; }
+.kidrow:first-child { border-top: 0; }
+.kbody { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.kbody .m { margin: 0; }
+.kname { font-size: 17px; font-weight: 600; }
+.kgo { font-size: 24px; color: var(--muted); padding: 0 4px; }
+.kdone { flex: none; font-size: 13px; font-weight: 700; padding: 3px 10px; border-radius: 999px; background: var(--done-bg); color: var(--ink); border: var(--bw) solid var(--line); }
 .bigtick { width: 52px; height: 52px; flex: none; padding: 0; border: calc(var(--bw) + 1px) solid var(--line); border-radius: var(--r-chk); background: var(--surface); color: var(--ink); font-size: 22px; font-weight: 700; cursor: pointer; }
 .bigtick.on { background: var(--success); border-color: var(--success); color: var(--on-success); }
 .irows { padding: 2px 0; }
@@ -214,6 +230,10 @@ button.pill { cursor: pointer; min-height: 40px; }
 .shopto { flex: none; margin-left: -8px; }
 .shopto select { max-width: 120px; min-height: 40px; padding: 6px 8px; border: var(--bw) solid var(--line); border-radius: 999px; background: var(--grab-bg); color: var(--ink); font-size: 13px; font-weight: 600; }
 .pills.wrap { flex-wrap: wrap; overflow: visible; }
+/* Shopping: hold a shop card to move it */
+#shopcards > .shopcard { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+.shopcard.lifted { position: relative; z-index: 5; outline: 3px solid var(--accent); outline-offset: 2px; box-shadow: 0 12px 28px rgba(0, 0, 0, .28); }
+body.dragging { cursor: grabbing; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 
 .repeat-sum { margin: 0; padding: 8px 12px; border: 1.5px dashed var(--line); border-radius: min(var(--r-btn), 14px); background: var(--surface); font-weight: 600; }

@@ -6,7 +6,7 @@
 
   var CFG = window.APP_CONFIG || {};
   var APP_NAME = CFG.APP_NAME || 'Family';
-  var VERSION = 'mvp-8';
+  var VERSION = 'mvp-9';
   var COLORS = ['#B9A8FF', '#FF8A7A', '#3DCBA8', '#FFC93C', '#7FC8F8', '#F7A8D8', '#A8E06C', '#FFB36B'];
   // Looks each person can pick for their own phone (styles.css has the details).
   // mini = colours for the little preview; bar = the phone's status bar colour.
@@ -83,7 +83,26 @@
   // Value = minutes before the task's time. Tasks with no time use 9:00 AM on the day.
   var REMIND_OPTS = [['none', 'No reminder'], ['0', 'At the time'], ['60', '1 hour before'], ['1440', '1 day before'], ['10080', '1 week before']];
   var REMIND_TIME_IF_NONE = '09:00';
-  function remindBase(dueOn, time) { return new Date((dueOn || todayStr()) + 'T' + (time || REMIND_TIME_IF_NONE).slice(0, 5)); }
+  // The day and time are the household's (its time zone), not the phone's: a phone set to
+  // another time zone, or travelling, still reminds at the family's 3:00 PM.
+  function remindBase(dueOn, time) {
+    var ymd = (dueOn || todayStr()).split('-').map(Number), hm = (time || REMIND_TIME_IF_NONE).slice(0, 5).split(':').map(Number);
+    var wall = Date.UTC(ymd[0], ymd[1] - 1, ymd[2], hm[0], hm[1]);
+    var tz = S.hh && S.hh.timezone;
+    if (!tz) return new Date(wall + new Date(wall).getTimezoneOffset() * 60000);   // no household yet: the phone's time
+    var at = wall;
+    for (var i = 0; i < 2; i++) at = wall - tzOffset(tz, at);   // twice, in case the offset changes around that moment
+    return new Date(at);
+  }
+  // how far ahead of UTC time zone tz is at instant ms, in milliseconds
+  function tzOffset(tz, ms) {
+    try {
+      var p = {};
+      new Intl.DateTimeFormat('en-CA', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' })
+        .formatToParts(new Date(ms)).forEach(function (x) { p[x.type] = x.value; });
+      return Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second) - Math.floor(ms / 1000) * 1000;
+    } catch (e) { return -new Date(ms).getTimezoneOffset() * 60000; }
+  }
   function remindChoice(x) {
     if (!x.remind_at) return 'none';
     var diff = String(Math.round((remindBase(x.due_on, x.due_time) - new Date(x.remind_at)) / 60000));
@@ -126,11 +145,13 @@
     busy: false,
     tab: LS.get('tab', 'today'),
     hh: null, me: null, members: [], tasks: [], items: [], chores: [], choreDone: [], shops: [],
+    upTab: LS.get('upTab', 'reminders'), // Upcoming tab: 'reminders' | 'tasks'
     addShop: LS.get('addShop', null), // which shop the Shopping add box files new items under (null = any shop)
     choresFor: null,           // whose timetable the Chores tab shows
-    weekOffset: 0,             // Chores tab: 0 = this week, -1 = last week, 1 = next week
+    weekOffset: 0,             // Chores tab: 0 = the 7 days around today, -1 = a week back, 1 = a week ahead
     forWho: null,              // quick-add assignee (null = anyone)
     showEarlier: false,
+    dragging: false,           // Shopping: a parent is moving a shop card (renders wait until they let go)
     sheet: null,
     outbox: LS.get('outbox', []),
     online: navigator.onLine,
@@ -354,8 +375,12 @@
   // ---------- derived data for Today ----------
   function todayModel() {
     var t = todayStr();
-    var mine = [], grabs = [], earlier = [], later = [];
+    var mine = [], grabs = [], earlier = [], later = [], reminders = [], soon = 0;
     S.tasks.forEach(function (x) {
+      if (x.is_reminder) {                       // reminders: today's show on Today, past ones drop off
+        if (x.due_on === t) reminders.push(x); else if (x.due_on > t) soon++;
+        return;
+      }
       var doneToday = x.status === 'done' && localDateOf(x.done_at) === t;
       if (x.status === 'open') {
         if (x.due_on && x.due_on < t) earlier.push(x);
@@ -370,7 +395,7 @@
       if (a.status !== b.status) return a.status === 'open' ? -1 : 1;
       return (a.due_time || '99').localeCompare(b.due_time || '99') || a.created_at.localeCompare(b.created_at);
     }
-    mine.sort(byTime); grabs.sort(byTime);
+    mine.sort(byTime); grabs.sort(byTime); reminders.sort(byTime);
     earlier.sort(function (a, b) { return a.due_on.localeCompare(b.due_on); });
     later.sort(function (a, b) { return a.due_on.localeCompare(b.due_on) || (a.due_time || '').localeCompare(b.due_time || ''); });
     // my chores for today (weekly, monthly when due, and up-for-grabs ones I grabbed)
@@ -381,7 +406,7 @@
     });
     var done = mine.filter(function (x) { return x.status === 'done'; }).length +
       chores.filter(function (c) { return isChoreDone(c, t); }).length;
-    return { mine: mine, grabs: grabs, grabChores: grabChores, earlier: earlier, later: later, chores: chores, done: done, total: mine.length + chores.length };
+    return { mine: mine, grabs: grabs, grabChores: grabChores, earlier: earlier, later: later, reminders: reminders, soon: later.length + soon, chores: chores, done: done, total: mine.length + chores.length };
   }
 
   function streak() {
@@ -420,6 +445,10 @@
     } else {
       var who = memberById(x.assignee_id);
       if (who) bits.push(esc(who.display_name));
+      var others = groupOf(S.tasks, x).filter(function (c) { return c !== x; }).map(function (c) {
+        var m = memberById(c.assignee_id); return m ? esc(m.display_name) + (c.status === 'done' ? ' ✓' : '') : null;
+      }).filter(function (v) { return v; });
+      if (others.length) bits.push('with ' + others.join(', '));
       if (x.due_on && x.due_on !== todayStr()) bits.push(fmtDay(x.due_on));
       if (detail) {
         if (x.due_time) bits.push(fmtTime(x.due_time));
@@ -437,6 +466,16 @@
       '<div class="body" data-act="edit-task" data-id="' + x.id + '"><div class="t">' + esc(x.title) + '</div>' +
       '<div class="m">' + (taskMeta(x, detail) || '&nbsp;') + '</div></div>' +
       '<button class="chk' + (done ? ' on' : '') + '" data-act="toggle-task" data-id="' + x.id + '" aria-label="' + (done ? 'Mark not done' : 'Mark done') + '">' + (done ? '&#10003;' : '') + '</button></div>';
+  }
+  // a reminder: something happening, nothing to tick
+  function reminderCard(x, detail) {
+    var bits = [];
+    if (x.due_on !== todayStr()) bits.push(fmtDay(x.due_on));
+    if (x.due_time) bits.push(fmtTime(x.due_time));
+    if (detail && x.remind_at) bits.push('🔔 ' + remindLabel(x));
+    return '<div class="card reminder"><div class="av bell" aria-hidden="true">🔔</div>' +
+      '<div class="body" data-act="edit-task" data-id="' + x.id + '"><div class="t">' + esc(x.title) + '</div>' +
+      '<div class="m">' + (bits.join(' · ') || 'Today') + '</div></div></div>';
   }
   function grabCard(x) {
     return '<div class="card grab"><div class="body" data-act="edit-task" data-id="' + x.id + '"><div class="t">' + esc(x.title) + '</div>' +
@@ -464,14 +503,19 @@
       (n ? '<span class="pill">' + starSvg() + n + ' day streak</span>' : '') + '</div>';
     h += '<div class="card progress">' + ring(m.done, m.total) + '<div><div class="head2">' + head + '</div><div class="sub2">' + sub + '</div></div></div>';
 
+    if (m.reminders.length) {
+      h += '<h2>Happening today</h2><div class="stack">' + m.reminders.map(function (x) { return reminderCard(x); }).join('') + '</div>';
+    }
+    // order (owner's call): Happening today, Tasks today, Chores today, Kids' chores today
+    if (m.mine.length || !m.chores.length) {
+      h += '<h2>Tasks today</h2><div class="stack">' +
+        (m.mine.length ? m.mine.map(function (x) { return taskCard(x); }).join('') : '<div class="empty">Nothing assigned for today.</div>') + '</div>';
+    }
     if (m.chores.length) {
       var td = todayStr();
       h += '<h2>Chores today</h2><div class="stack">' + m.chores.map(function (c) { return choreCard(c, td); }).join('') + '</div>';
     }
-    if (m.mine.length || !m.chores.length) {
-      h += '<h2>Due today</h2><div class="stack">' +
-        (m.mine.length ? m.mine.map(function (x) { return taskCard(x); }).join('') : '<div class="empty">Nothing assigned for today.</div>') + '</div>';
-    }
+    h += kidsChoresCard();
     if (m.grabs.length || m.grabChores.length) {
       h += '<h2>Up for grabs</h2><div class="stack">' + m.grabs.map(grabCard).join('') + m.grabChores.map(grabChoreCard).join('') + '</div>';
     }
@@ -479,19 +523,41 @@
       h += '<button class="link" data-act="toggle-earlier">Earlier (' + m.earlier.length + ') ' + (S.showEarlier ? '▴' : '▾') + '</button>';
       if (S.showEarlier) h += '<div class="stack">' + m.earlier.map(function (x) { return taskCard(x, true); }).join('') + '</div>';
     }
-    if (m.later.length) {
-      h += '<button class="link" data-act="tab" data-tab="upcoming">Coming up (' + m.later.length + ') →</button>';
+    if (m.soon) {
+      h += '<button class="link" data-act="tab" data-tab="upcoming">Coming up (' + m.soon + ') →</button>';
     }
     return h;
   }
 
+  // Parents only: how far each kid is with today's chores. Tap a kid to open their timetable.
+  function kidsChoresCard() {
+    if (!isAdult()) return '';
+    var t = todayStr();
+    var rows = S.members.filter(function (k) { return k.role === 'child'; }).map(function (k) {
+      var list = choresFor(k.id).filter(function (c) { return dueToday(c, t); }).concat(grabbedBy(k.id, t));
+      if (!list.length) return '';
+      var left = list.filter(function (c) { return !isChoreDone(c, t); });
+      var got = list.length - left.length;
+      var sub = got + ' of ' + list.length + (left.length && left.length <= 2 ? ' · ' + left.map(function (c) { return esc(c.title); }).join(', ') + ' left' : '');
+      return '<button class="kidrow" data-act="kid-chores" data-id="' + k.id + '" aria-label="' + esc(k.display_name) + ': ' + got + ' of ' + list.length + ' chores done. Open their timetable">' +
+        avatar(k) + '<span class="kbody"><span class="kname">' + esc(k.display_name) + '</span><span class="m">' + sub + '</span>' +
+        '<span class="bar-track thin"><span class="bar-fill" style="width:' + Math.round(100 * got / list.length) + '%"></span></span></span>' +
+        (left.length ? '<span class="kgo" aria-hidden="true">›</span>' : '<span class="kdone">All done ✓</span>') + '</button>';
+    }).join('');
+    return rows ? '<h2>Kids&#39; chores today</h2><div class="card block kids">' + rows + '</div>' : '';
+  }
+
   // ---------- Upcoming: everything dated after today ----------
-  function upcomingGroups() {
+  function upcomingList(reminders) {
+    var t = todayStr();
+    return S.tasks.filter(function (x) { return x.due_on && x.due_on > t && !x.is_reminder === !reminders; });
+  }
+  function upcomingGroups(reminders) {
     var t = todayStr();
     var endThis = addDays(t, 6 - (new Date().getDay() + 6) % 7);   // weeks run Monday to Sunday
     var endNext = addDays(endThis, 7);
     var groups = [], byKey = {};
-    S.tasks.filter(function (x) { return x.due_on && x.due_on > t; }).sort(function (a, b) {
+    upcomingList(reminders).sort(function (a, b) {
       return a.due_on.localeCompare(b.due_on) || (a.due_time || '99').localeCompare(b.due_time || '99') || a.created_at.localeCompare(b.created_at);
     }).forEach(function (x) {
       var key = x.due_on <= endThis ? 'This week' : x.due_on <= endNext ? 'Next week' : fmtMonth(x.due_on);
@@ -502,24 +568,34 @@
   }
 
   function viewUpcoming() {
-    var groups = upcomingGroups();
-    var h = '<div class="head"><h1>Upcoming</h1></div>';
+    var rem = S.upTab !== 'tasks';
+    var groups = upcomingGroups(rem);
+    var h = '<div class="head"><h1>Upcoming</h1></div>' +
+      '<div class="seg" role="tablist">' +
+      [['reminders', 'Reminders', upcomingList(true).length], ['tasks', 'Tasks', upcomingList(false).length]].map(function (o) {
+        var on = (o[0] === 'reminders') === rem;
+        return '<button role="tab" class="' + (on ? 'on' : '') + '" aria-selected="' + on + '" data-act="up-tab" data-v="' + o[0] + '">' +
+          o[1] + (o[2] ? ' <span class="n">' + o[2] + '</span>' : '') + '</button>';
+      }).join('') + '</div>';
     if (!groups.length) {
-      return h + '<div class="empty">Nothing coming up yet. Add appointments, school dates or anything else with a date, and get a reminder before it.</div>';
+      return h + '<div class="empty">' + (rem
+        ? 'No reminders yet. Add appointments, school dates or renewals, and get a heads-up before them.'
+        : 'No tasks coming up. Add things someone has to do by a date, like paying a bill.') + '</div>';
     }
     groups.forEach(function (g) {
-      h += '<h2>' + esc(g.name) + '</h2><div class="stack">' + g.items.map(function (x) { return taskCard(x, false, true); }).join('') + '</div>';
+      h += '<h2>' + esc(g.name) + '</h2><div class="stack">' + g.items.map(function (x) {
+        return rem ? reminderCard(x, true) : taskCard(x, false, true);
+      }).join('') + '</div>';
     });
     return h;
   }
   function dockUpcoming() {
-    return '<button class="btn wide" data-act="new-task">+ Add something coming up</button>';
+    return '<button class="btn wide" data-act="new-task">+ Add a ' + (S.upTab === 'tasks' ? 'task' : 'reminder') + '</button>';
   }
 
   // ---------- Chores: repeating chores and the weekly timetable ----------
   var DAY_NAMES = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
   function isoDay(ymd) { var p = ymd.split('-'); return (new Date(+p[0], +p[1] - 1, +p[2]).getDay() + 6) % 7 + 1; }  // Mon = 1 ... Sun = 7
-  function weekStart(offset) { var t = todayStr(); return addDays(t, 1 - isoDay(t) + 7 * offset); }
   function choreById(id) { for (var i = 0; i < S.chores.length; i++) if (S.chores[i].id === id) return S.chores[i]; return null; }
   var ANYONE = 'anyone';                       // Chores tab: the up-for-grabs timetable
   var DAY_FULL = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
@@ -680,14 +756,15 @@
     var list2 = all.filter(function (c) { return !isMonthly(c); });
     var monthly = all.filter(isMonthly);
     if (list2.length) {
-      var ws = weekStart(S.weekOffset), we = addDays(ws, 6);
-      var wname = S.weekOffset === 0 ? 'This week' : S.weekOffset === -1 ? 'Last week' : S.weekOffset === 1 ? 'Next week' : 'Week of ' + fmtDate(ws);
+      // today in the middle: 3 days back, 3 days ahead; the arrows move a week (owner's call)
+      var ws = addDays(t, -3 + 7 * S.weekOffset), we = addDays(ws, 6);
+      var wname = (S.weekOffset === 0 ? 'Today, ' : '') + fmtDate(addDays(ws, 3));   // the middle day's date
       h += '<div class="weeknav"><button class="btn white" data-act="week" data-v="-1" aria-label="Previous week">‹</button>' +
         '<div class="center"><b>' + wname + '</b><div class="muted small">' + fmtDate(ws) + ' – ' + fmtDate(we) + '</div></div>' +
         '<button class="btn white" data-act="week" data-v="1" aria-label="Next week">›</button></div>';
       var days = []; for (var i = 0; i < 7; i++) days.push(addDays(ws, i));
       h += '<table class="tt"><thead><tr><th class="name"></th>' + days.map(function (d, i) {
-        return '<th' + (d === t ? ' class="today"' : '') + '><span>' + DAY_NAMES[i].charAt(0) + '<br>' + +d.slice(8) + '</span></th>';
+        return '<th' + (d === t ? ' class="today"' : '') + '><span>' + DAY_NAMES[isoDay(d) - 1].charAt(0) + '<br>' + +d.slice(8) + '</span></th>';
       }).join('') + '</tr></thead><tbody>' + list2.map(function (c) {
         return '<tr><td class="name"' + (adult ? ' data-act="edit-chore" data-id="' + c.id + '"' : '') + '>' + esc(c.title) +
           (c.due_time ? '<div class="muted small">' + fmtTime(c.due_time) + '</div>' : '') + '</td>' +
@@ -695,8 +772,8 @@
       }).join('') + '</tbody></table>';
       var due = 0, done = 0;
       days.forEach(function (d) { if (d > t) return; list2.forEach(function (c) { if (choreOn(c, d)) { due++; if (isChoreDone(c, d)) done++; } }); });
-      if (due) h += '<p class="muted center">' + (S.weekOffset > 0 ? '' : done + ' of ' + due + ' done so far' + (S.weekOffset < 0 ? '' : ' this week') + '.') + '</p>';
-      if (S.weekOffset !== 0) h += '<button class="link" data-act="week-now">Back to this week</button>';
+      if (due) h += '<p class="muted center">' + (S.weekOffset > 0 ? '' : done + ' of ' + due + ' done so far' + (S.weekOffset < 0 ? '' : ' in these 7 days') + '.') + '</p>';
+      if (S.weekOffset !== 0) h += '<button class="link" data-act="week-now">Back to today</button>';
     }
     if (monthly.length) {
       h += '<h2>This month</h2><div class="stack">' + monthly.map(monthlyRow).join('') + '</div>';
@@ -737,7 +814,20 @@
   // ---------- Shopping: one big card per shop, items as small rows inside ----------
   var SHOP_SUGGESTIONS = ['Supermarket', 'Watsons', 'Guardian', 'MR DIY', '99 Speedmart', "Lotus's", 'Pasar'];
   function shopById(id) { for (var i = 0; i < S.shops.length; i++) if (S.shops[i].id === id) return S.shops[i]; return null; }
-  function shopsSorted() { return S.shops.slice().sort(function (a, b) { return a.created_at.localeCompare(b.created_at); }); }
+  // the family's order: arranged shops first (position), then newer ones oldest first
+  function shopsSorted() {
+    return S.shops.slice().sort(function (a, b) {
+      var pa = a.position == null ? 1e9 : a.position, pb = b.position == null ? 1e9 : b.position;
+      return pa - pb || a.created_at.localeCompare(b.created_at);
+    });
+  }
+  // every card in order, "Any shop" as null at its saved place (default: after the shops)
+  function shopOrder() {
+    var list = shopsSorted().map(function (sh) { return sh.id; });
+    var at = S.hh && S.hh.any_shop_pos != null ? Math.min(S.hh.any_shop_pos, list.length) : list.length;
+    list.splice(at, 0, null);
+    return list;
+  }
   function forgetShop(id) {                       // a shop was deleted: its items become "any shop"
     S.items.forEach(function (i) { if (i.shop_id === id) i.shop_id = null; });
     if (S.addShop === id) { S.addShop = null; LS.set('addShop', null); }
@@ -760,15 +850,15 @@
     var id = shop ? shop.id : '', name = shop ? shop.name : 'Any shop';
     var n = items.length, got = items.filter(function (x) { return x.checked; }).length;
     if (shop && !n) {
-      return '<div class="shopcard slim empty"><span class="sname">' + esc(name) + '</span><span class="muted small">Nothing to buy</span>' +
+      return '<div class="shopcard slim empty" data-shop="' + id + '"><span class="sname">' + esc(name) + '</span><span class="muted small">Nothing to buy</span>' +
         '<button class="btn white small-btn" data-act="add-to" data-id="' + id + '">+ Add</button></div>';
     }
     if (got === n) {
-      return '<div class="shopcard slim done"><button class="bigtick on" data-act="shop-tick" data-id="' + id + '" aria-label="Put all ' + esc(name) + ' items back on the list">&#10003;</button>' +
+      return '<div class="shopcard slim done" data-shop="' + id + '"><button class="bigtick on" data-act="shop-tick" data-id="' + id + '" aria-label="Put all ' + esc(name) + ' items back on the list">&#10003;</button>' +
         '<span class="sname">' + esc(name) + ' <span class="muted small">· all ' + n + ' done</span></span>' +
         '<button class="btn white small-btn" data-act="clear-shop" data-id="' + id + '">Clear</button></div>';
     }
-    return '<div class="shopcard' + (shop ? '' : ' any') + '"><div class="shophead"><div class="sinfo"><div class="sname">' + esc(name) + '</div>' +
+    return '<div class="shopcard' + (shop ? '' : ' any') + '" data-shop="' + id + '"><div class="shophead"><div class="sinfo"><div class="sname">' + esc(name) + '</div>' +
       '<div class="muted small">' + got + ' of ' + n + ' in the trolley</div>' +
       '<div class="bar-track thin"><div class="bar-fill" style="width:' + Math.round(100 * got / n) + '%"></div></div></div>' +
       '<button class="bigtick" data-act="shop-tick" data-id="' + id + '" aria-label="Tick off everything for ' + esc(name) + '"></button></div>' +
@@ -781,16 +871,33 @@
     if (!S.items.length && !S.shops.length) {
       return h + '<div class="empty">The list is empty. Add something below, or tap <b>+ New shop</b> to keep a list for Watsons, MR DIY and so on.</div>';
     }
-    // shops still to visit first, then "any shop", then finished shops, then shops with nothing on them
+    // in the family's order, but finished shops and empty ones still move down
     var active = [], done = [], empty = [];
-    shopsSorted().forEach(function (sh) {
-      var it = itemsOf(sh.id);
+    shopOrder().forEach(function (id) {
+      var sh = id ? shopById(id) : null, it = itemsOf(id);
+      if (!id && !it.length) return;                 // "Any shop" only shows when it has items
       (!it.length ? empty : it.every(function (x) { return x.checked; }) ? done : active).push(shopCard(sh, it));
     });
-    var any = itemsOf(null);
-    if (any.length) (any.every(function (x) { return x.checked; }) ? done : active).push(shopCard(null, any));
     if (!S.items.length) h += '<div class="empty">Nothing to buy right now.</div>';
-    return h + '<div class="stack">' + active.concat(done, empty).join('') + '</div>';
+    var cards = active.concat(done, empty);
+    return h + '<div class="stack" id="shopcards">' + cards.join('') + '</div>' +
+      (isAdult() && cards.length > 1 ? '<p class="muted small center">Hold a shop to move it up or down.</p>' : '');
+  }
+  // Save the family's shop order. order = shop ids top to bottom, null = "Any shop".
+  function saveShopOrder(order) {
+    var ops = [];
+    order.filter(function (id) { return id; }).forEach(function (id, n) {
+      var sh = shopById(id);
+      if (sh && sh.position !== n) ops.push({ table: 'shops', kind: 'update', id: id, patch: { position: n } });
+    });
+    var anyAt = order.indexOf(null);
+    if (S.hh.any_shop_pos !== anyAt) {
+      S.hh.any_shop_pos = anyAt; saveCache();
+      sb.from('households').update({ any_shop_pos: anyAt }).eq('id', S.hh.id).then(function (r) {
+        if (r.error) toast(isNetErr(r.error) ? 'You need to be online to move Any shop.' : r.error.message);
+      });
+    }
+    if (ops.length) queueMany(ops); else render();
   }
   function dockShopping() {
     var sel = S.addShop && shopById(S.addShop) ? S.addShop : '';
@@ -913,7 +1020,55 @@
     return h;
   }
 
+  // ---------- more than one person: one linked copy each (same group_id) ----------
+  function groupOf(list, x) { return x.group_id ? list.filter(function (y) { return y.group_id === x.group_id; }) : [x]; }
+  // people = member ids ([] = Anyone). Updates the copies that stay, adds copies for new people,
+  // removes copies for people taken off. Returns the queued ops.
+  // reuse = hand a removed person's copy to an added person instead of delete + insert
+  // (tasks: kids may not delete; chores never, since each copy's ticks belong to its person).
+  function syncGroup(table, key, copies, people, shared, extra, reuse) {
+    var want = people.length ? people.slice() : [null];
+    var gid = want.length > 1 ? (copies.filter(function (c) { return c.group_id; })[0] || {}).group_id || (copies[0] && copies[0].id) || uuid() : null;
+    var ops = [], left = want.slice(), spare = [];
+    copies.forEach(function (c) { var i = left.indexOf(c[key] || null); if (i < 0) spare.push(c); else left.splice(i, 1); });
+    copies.forEach(function (c) {
+      var patch = Object.assign({}, shared);
+      if (spare.indexOf(c) >= 0) {
+        if (!reuse || !left.length) { ops.push({ table: table, kind: 'delete', id: c.id }); return; }
+        patch[key] = left.shift(); Object.assign(patch, extra || {});   // a fresh copy for the new person
+      }
+      if (want.length > 1 || c.group_id) patch.group_id = gid || c.group_id;
+      ops.push({ table: table, kind: 'update', id: c.id, patch: patch });
+    });
+    left.forEach(function (pid) {
+      var row = Object.assign({ id: uuid(), household_id: S.hh.id }, shared, extra || {});
+      row[key] = pid; row.group_id = gid;
+      ops.push({ table: table, kind: 'insert', id: row.id, row: row });
+    });
+    return ops;
+  }
+  function peoplePicker(people, anyLabel) {
+    function pill(v, label, on) {
+      return '<button type="button" class="pill' + (on ? ' sel' : ' white') + '" data-act="pick-person" data-v="' + v + '" aria-pressed="' + on + '">' + label + '</button>';
+    }
+    return '<div class="pills wrap">' + pill('', anyLabel, !people.length) + S.members.map(function (m) {
+      return pill(m.id, esc(m.display_name), people.indexOf(m.id) >= 0);
+    }).join('') + '</div>';
+  }
+
   // ---------- sheets ----------
+  function kindPicker(isRem) {
+    return '<div class="field">What is it?<div class="pills">' + [['reminder', 'Reminder'], ['task', 'Task']].map(function (o) {
+      var on = (o[0] === 'reminder') === isRem;
+      return '<button type="button" class="pill' + (on ? ' sel' : ' white') + '" data-act="task-kind" data-v="' + o[0] + '" aria-pressed="' + on + '">' + o[1] + '</button>';
+    }).join('') + '</div><span class="muted small">' +
+      (isRem ? 'Something happening. The whole family gets the heads-up; nothing to tick.' : 'Something someone has to do, and tick off.') + '</span></div>';
+  }
+  function whoField() {
+    var n = S.sheet.people.length;
+    return '<div class="field">Who' + peoplePicker(S.sheet.people, 'Anyone (up for grabs)') +
+      (n > 1 ? '<span class="muted small">Each of the ' + n + ' gets their own copy to tick.</span>' : '') + '</div>';
+  }
   function sheetHtml() {
     var s = S.sheet;
     if (!s) return '';
@@ -923,27 +1078,31 @@
       if (!x) { S.sheet = null; return ''; }
       var canDelete = isAdult() || (S.me && x.created_by === S.me.id);
       var due = x.due_on || '';
-      inner = '<h3>Edit task</h3><form class="stack" data-form="task" data-id="' + x.id + '">' +
+      if (!s.kind) s.kind = x.is_reminder ? 'reminder' : 'task';
+      if (!s.people) s.people = groupOf(S.tasks, x).map(function (c) { return c.assignee_id; }).filter(function (v) { return v; });
+      var isRem = s.kind === 'reminder';
+      inner = '<h3>' + (isRem ? 'Edit reminder' : 'Edit task') + '</h3><form class="stack" data-form="task" data-id="' + x.id + '">' +
+        kindPicker(isRem) +
         '<label class="field">What<input name="title" maxlength="120" required value="' + esc(x.title) + '"></label>' +
-        '<label class="field">Who<select name="assignee"><option value="">Anyone (up for grabs)</option>' +
-        S.members.map(function (m) { return '<option value="' + m.id + '"' + (m.id === x.assignee_id ? ' selected' : '') + '>' + esc(m.display_name) + '</option>'; }).join('') + '</select></label>' +
-        '<label class="field">Day<input type="date" id="due-date" name="due_on" value="' + esc(due) + '"></label>' +
+        (isRem ? '' : whoField()) +
+        '<label class="field">Day<input type="date" id="due-date" name="due_on"' + (isRem ? ' required' : '') + ' value="' + esc(due) + '"></label>' +
         '<div class="pills"><button type="button" class="pill white" data-act="set-day" data-v="' + todayStr() + '">Today</button>' +
         '<button type="button" class="pill white" data-act="set-day" data-v="' + addDays(todayStr(), 1) + '">Tomorrow</button>' +
-        '<button type="button" class="pill white" data-act="set-day" data-v="">Any day</button></div>' +
+        (isRem ? '' : '<button type="button" class="pill white" data-act="set-day" data-v="">Any day</button>') + '</div>' +
         '<label class="field">Time (optional)<input type="time" name="due_time" value="' + esc((x.due_time || '').slice(0, 5)) + '"></label>' +
         // a task with no time and no reminder gets "At the time" as soon as a time is typed (see the input listener)
         reminderField(remindChoice(x), !x.remind_at && !x.due_time) +
         '<label class="field">Notes<textarea name="notes" rows="2" maxlength="1000">' + esc(x.notes || '') + '</textarea></label>' +
         '<button class="btn">Save</button></form>' +
-        '<div class="row"><button class="btn white" data-act="toggle-task" data-id="' + x.id + '" data-close="1">' + (x.status === 'done' ? 'Not done yet' : 'Mark done') + '</button>' +
+        '<div class="row">' + (isRem ? '' : '<button class="btn white" data-act="toggle-task" data-id="' + x.id + '" data-close="1">' + (x.status === 'done' ? 'Not done yet' : 'Mark done') + '</button>') +
         (canDelete ? '<button class="btn danger" data-act="delete-task" data-id="' + x.id + '">Delete</button>' : '') + '</div>';
     } else if (s.type === 'new-task') {
       var tmrw = addDays(todayStr(), 1);
-      inner = '<h3>Add something coming up</h3><form class="stack" data-form="new-task" autocomplete="off">' +
-        '<label class="field">What<input name="title" maxlength="120" required placeholder="e.g. Dentist for Khayla"></label>' +
-        '<label class="field">Who<select name="assignee"><option value="">Anyone (up for grabs)</option>' +
-        S.members.map(function (m) { return '<option value="' + m.id + '">' + esc(m.display_name) + '</option>'; }).join('') + '</select></label>' +
+      var newRem = s.kind === 'reminder';
+      inner = '<h3>' + (newRem ? 'Add a reminder' : 'Add a task') + '</h3><form class="stack" data-form="new-task" autocomplete="off">' +
+        kindPicker(newRem) +
+        '<label class="field">What<input name="title" maxlength="120" required placeholder="' + (newRem ? 'e.g. Dentist for Khayla' : 'e.g. Pay school fees') + '"></label>' +
+        (newRem ? '' : whoField()) +
         '<label class="field">Day<input type="date" id="due-date" name="due_on" required min="' + todayStr() + '" value="' + tmrw + '"></label>' +
         '<div class="pills"><button type="button" class="pill white" data-act="set-day" data-v="' + tmrw + '">Tomorrow</button>' +
         '<button type="button" class="pill white" data-act="set-day" data-v="' + addDays(todayStr(), 7) + '">In a week</button></div>' +
@@ -954,7 +1113,6 @@
     } else if (s.type === 'chore') {
       var ch = s.id ? choreById(s.id) : null;
       if (s.id && !ch) { S.sheet = null; return ''; }
-      var forId = ch ? (ch.member_id || '') : (s.member && s.member !== ANYONE ? s.member : '');
       var monthlySel = s.repeat === 'monthly';
       function pickPills(act, opts, cur) {
         return opts.map(function (o) {
@@ -964,9 +1122,8 @@
       }
       inner = '<h3>' + (ch ? 'Edit chore' : 'Add a chore') + '</h3><form class="stack" data-form="chore" data-id="' + (ch ? ch.id : '') + '" autocomplete="off">' +
         '<label class="field">What<input name="title" maxlength="80" required placeholder="e.g. Make your bed" value="' + esc(ch ? ch.title : '') + '"></label>' +
-        '<label class="field">For<select name="member"><option value=""' + (forId === '' ? ' selected' : '') + '>Anyone (up for grabs)</option>' + S.members.map(function (m) {
-          return '<option value="' + m.id + '"' + (m.id === forId ? ' selected' : '') + '>' + esc(m.display_name) + '</option>';
-        }).join('') + '</select></label>' +
+        '<div class="field">For' + peoplePicker(s.people, 'Anyone (up for grabs)') +
+          (s.people.length > 1 ? '<span class="muted small">Each of the ' + s.people.length + ' gets it in their own timetable, with their own tick.</span>' : '') + '</div>' +
         '<div class="field">How often<div class="pills">' + pickPills('chore-repeat', [['weekly', 'Weekly'], ['monthly', 'Monthly']], s.repeat) + '</div></div>' +
         (monthlySel ? '<div class="field">Which week<div class="pills wrap">' +
           pickPills('chore-week', [[1, '1st'], [2, '2nd'], [3, '3rd'], [4, '4th'], [5, 'Last'], [0, 'Any']], s.week) + '</div></div>' : '') +
@@ -985,7 +1142,7 @@
           : s.week === 0 ? 'Can be done any day that month. It shows on Today in the month\'s last week if it isn\'t done.'
             : 'It shows on Today on that day. Ticking it once covers the whole month.') + '</p>' +
         '<button class="btn">' + (ch ? 'Save' : 'Add') + '</button></form>' +
-        (ch ? '<button class="btn danger" data-act="delete-chore" data-id="' + ch.id + '">Delete chore</button>' : '');
+        (ch ? '<button class="btn danger" data-act="delete-chore" data-id="' + ch.id + '">Delete chore' + (groupOf(S.chores, ch).length > 1 ? ' for everyone' : '') + '</button>' : '');
     } else if (s.type === 'item') {
       var it = S.items.filter(function (i) { return i.id === s.id; })[0];
       if (!it) { S.sheet = null; return ''; }
@@ -1036,6 +1193,7 @@
 
   // ---------- render ----------
   function render() {
+    if (S.dragging) { S.renderLater = true; return; }   // redraw once the card is dropped
     var root = document.getElementById('app');
     // keep what people are typing across re-renders (live updates arrive any time)
     function keyOf(el) {
@@ -1154,6 +1312,9 @@
     },
     'edit-task': function (el) { S.sheet = { type: 'task', id: el.getAttribute('data-id') }; render(); },
     'chores-for': function (el) { S.choresFor = el.getAttribute('data-id'); render(); },
+    'kid-chores': function (el) {
+      S.choresFor = el.getAttribute('data-id'); S.weekOffset = 0; S.tab = 'chores'; LS.set('tab', S.tab); render(); window.scrollTo(0, 0);
+    },
     'week': function (el) { S.weekOffset += Number(el.getAttribute('data-v')); render(); },
     'week-now': function () { S.weekOffset = 0; render(); },
     'chore-tick': function (el) {
@@ -1168,13 +1329,15 @@
     },
     'new-chore': function () {
       if (!isAdult()) return;
-      S.sheet = { type: 'chore', member: choresWho(), days: [1, 2, 3, 4, 5, 6, 7], repeat: 'weekly', week: 1, every: 1 }; render();
+      var who = choresWho();
+      S.sheet = { type: 'chore', people: who && who !== ANYONE ? [who] : [], days: [1, 2, 3, 4, 5, 6, 7], repeat: 'weekly', week: 1, every: 1 }; render();
       var t = document.querySelector('form[data-form=chore] input[name=title]'); if (t) t.focus();
     },
     'edit-chore': function (el) {
       var c = choreById(el.getAttribute('data-id'));
       if (!c || !isAdult()) return;
       S.sheet = { type: 'chore', id: c.id, days: c.days.slice(), repeat: c.repeat || 'weekly',
+        people: groupOf(S.chores, c).map(function (g) { return g.member_id; }).filter(function (v) { return v; }),
         week: c.month_week == null ? 1 : c.month_week, every: c.every_months || 1 }; render();
     },
     'chore-day': function (el) {
@@ -1202,12 +1365,28 @@
       if (!c) return;
       if (S.sheet.confirm !== c.id) { S.sheet.confirm = c.id; el.textContent = 'Tap again to delete "' + c.title + '" and its ticks'; return; }
       S.sheet = null;
-      S.choreDone = S.choreDone.filter(function (d) { return d.chore_id !== c.id; });
-      queue({ table: 'chores', kind: 'delete', id: c.id });
+      var ids = groupOf(S.chores, c).map(function (g) { return g.id; });
+      S.choreDone = S.choreDone.filter(function (d) { return ids.indexOf(d.chore_id) < 0; });
+      queueMany(ids.map(function (id) { return { table: 'chores', kind: 'delete', id: id }; }));
       toast('Chore deleted.');
     },
-    'new-task': function () { S.sheet = { type: 'new-task' }; render(); var t = document.querySelector('form[data-form=new-task] input[name=title]'); if (t) t.focus(); },
-    'delete-task': function (el) { S.sheet = null; queue({ table: 'tasks', kind: 'delete', id: el.getAttribute('data-id') }); toast('Deleted.'); },
+    'up-tab': function (el) { S.upTab = el.getAttribute('data-v'); LS.set('upTab', S.upTab); render(); },
+    'task-kind': function (el) { S.sheet.kind = el.getAttribute('data-v'); render(); },
+    'pick-person': function (el) {
+      var v = el.getAttribute('data-v'), p = S.sheet.people;
+      if (!v) S.sheet.people = [];
+      else if (p.indexOf(v) >= 0) p.splice(p.indexOf(v), 1);
+      else p.push(v);
+      render();
+    },
+    'new-task': function () { S.sheet = { type: 'new-task', kind: S.upTab === 'tasks' ? 'task' : 'reminder', people: [] }; render(); var t = document.querySelector('form[data-form=new-task] input[name=title]'); if (t) t.focus(); },
+    'delete-task': function (el) {
+      var x = S.tasks.filter(function (t) { return t.id === el.getAttribute('data-id'); })[0];
+      if (!x) return;
+      S.sheet = null;
+      queueMany(groupOf(S.tasks, x).map(function (c) { return { table: 'tasks', kind: 'delete', id: c.id }; }));
+      toast('Deleted.');
+    },
     'set-day': function (el) { var d = document.getElementById('due-date'); if (d) d.value = el.getAttribute('data-v'); },
     'toggle-earlier': function () { S.showEarlier = !S.showEarlier; render(); },
     'for': function (el) { S.forWho = el.getAttribute('data-id') || null; render(); },
@@ -1285,7 +1464,18 @@
         return reg.showNotification(APP_NAME, { body: 'Test: notifications work on this phone.', icon: 'icon-192.png' });
       }).catch(function (e) { toast(e.message); });
     },
-    'sign-out': function () { signOut(); },
+    'sign-out': function (el) {
+      // changes made offline that haven't reached the server would be lost: ask once more
+      var n = S.outbox.length;
+      if (n && !el.getAttribute('data-sure')) {
+        el.setAttribute('data-sure', '1');
+        el.textContent = 'Sign out anyway (lose ' + n + (n > 1 ? ' changes)' : ' change)');
+        toast((S.online ? 'Still saving ' : 'You\'re offline. ') + n + (n > 1 ? ' changes haven\'t' : ' change hasn\'t') +
+          ' reached the family yet. Wait until you\'re online, or tap again to sign out and lose ' + (n > 1 ? 'them.' : 'it.'));
+        return;
+      }
+      signOut();
+    },
     'auth-step': function (el) { setAuthStep(el.getAttribute('data-step')); render(); }
   };
 
@@ -1313,12 +1503,17 @@
       var e = f.elements;
       var dueOn = e.due_on.value || null;
       var time = e.due_time.value || null;
+      var isRem = S.sheet.kind === 'reminder';
+      if (isRem && !dueOn) return;
       var remindAt = remindAtFor(e.remind.value, dueOn, time, x.remind_at);
+      var people = isRem ? [] : S.sheet.people.slice();
       S.sheet = null;
-      queue({ table: 'tasks', kind: 'update', id: id, patch: {
-        title: e.title.value.trim(), assignee_id: e.assignee.value || null, due_on: dueOn,
+      var shared = {
+        title: e.title.value.trim(), is_reminder: isRem, due_on: dueOn,
         due_time: time, remind_at: remindAt || null, notes: e.notes.value.trim() || null
-      } });
+      };
+      if (isRem) shared.status = 'open';             // reminders are never ticked
+      queueMany(syncGroup('tasks', 'assignee_id', groupOf(S.tasks, x), people, shared, { status: 'open' }, true));
       if (remindAt === undefined) toast('That reminder time has already passed, so no reminder was set.');
     },
     'new-task': function (f) {
@@ -1328,12 +1523,15 @@
       if (!title || !dueOn) return;
       var time = e.due_time.value || null;
       var remindAt = remindAtFor(e.remind.value, dueOn, time, null);
-      var row = {
-        id: uuid(), household_id: S.hh.id, title: title, assignee_id: e.assignee.value || null, status: 'open',
+      var isRem = S.sheet.kind === 'reminder';
+      var people = isRem ? [] : S.sheet.people.slice();
+      var shared = {
+        title: title, is_reminder: isRem, status: 'open',
         due_on: dueOn, due_time: time, remind_at: remindAt || null, notes: e.notes.value.trim() || null
       };
       S.sheet = null;
-      queue({ table: 'tasks', kind: 'insert', id: row.id, row: row });
+      S.upTab = isRem ? 'reminders' : 'tasks'; LS.set('upTab', S.upTab);   // show the list it went into
+      queueMany(syncGroup('tasks', 'assignee_id', [], people, shared));
       toast(remindAt === undefined ? 'Added, but that reminder time has already passed, so no reminder was set.'
         : 'Added for ' + fmtDay(dueOn) + (remindAt ? '. Reminder set.' : '.'));
     },
@@ -1345,14 +1543,18 @@
       if (!title) return;
       if (!days.length) { toast('Pick at least one day.'); return; }
       var monthly = S.sheet.repeat === 'monthly';
-      var fields = { title: title, member_id: e.member.value || null, days: days, due_time: e.due_time.value || null,
+      var fields = { title: title, days: days, due_time: e.due_time.value || null,
         repeat: monthly ? 'monthly' : 'weekly', month_week: monthly ? S.sheet.week : null, every_months: monthly ? S.sheet.every : 1 };
-      S.sheet = null; S.choresFor = fields.member_id || ANYONE;
-      if (id) queue({ table: 'chores', kind: 'update', id: id, patch: fields });
-      else {
-        var row = Object.assign({ id: uuid(), household_id: S.hh.id }, fields);
-        queue({ table: 'chores', kind: 'insert', id: row.id, row: row });
-      }
+      var people = S.sheet.people.slice();
+      var c = id ? choreById(id) : null;
+      var copies = c ? groupOf(S.chores, c) : [];
+      // ticks of a removed person's copy go with it
+      var gone = copies.filter(function (g) { return (people.length ? people : [null]).indexOf(g.member_id || null) < 0; }).map(function (g) { return g.id; });
+      S.choreDone = S.choreDone.filter(function (d) { return gone.indexOf(d.chore_id) < 0; });
+      S.sheet = null;
+      if (!people.length) S.choresFor = ANYONE;
+      else if (people.indexOf(S.choresFor) < 0) S.choresFor = people[0];
+      queueMany(syncGroup('chores', 'member_id', copies, people, fields));
       toast(id ? 'Saved.' : 'Chore added.');
     },
     'item': function (f) {
@@ -1441,6 +1643,72 @@
       S.hh = r.data; S.sheet = null; saveCache(); render(); toast('Saved.');
     }).catch(function (e) { toast(isNetErr(e) ? 'You need to be online for that.' : e.message); });
   }
+
+  // ---------- Shopping: hold a shop card, then drag it up or down (parents) ----------
+  (function () {
+    var HOLD_MS = 450, SLOP = 10;
+    var timer = null, card = null, list = null, startY = 0, startTop = 0, x0 = 0, y0 = 0, lastTouch = 0, swallowClick = false;
+    function pointY(ev) { var t = ev.touches ? ev.touches[0] || ev.changedTouches[0] : ev; return t.clientY; }
+    function pointX(ev) { var t = ev.touches ? ev.touches[0] || ev.changedTouches[0] : ev; return t.clientX; }
+    function cancelHold() { clearTimeout(timer); timer = null; if (!S.dragging) card = null; }
+    function down(ev) {
+      if (ev.type === 'mousedown' && (ev.button !== 0 || Date.now() - lastTouch < 800)) return;
+      if (ev.type === 'touchstart') { lastTouch = Date.now(); if (ev.touches.length > 1) return; }
+      var c = ev.target.closest && ev.target.closest('#shopcards > .shopcard');
+      if (!c || S.sheet || !isAdult() || c.parentNode.children.length < 2) return;
+      card = c; list = c.parentNode; x0 = pointX(ev); y0 = pointY(ev);
+      clearTimeout(timer);
+      timer = setTimeout(function () { lift(y0); }, HOLD_MS);
+    }
+    function lift(y) {
+      timer = null;
+      if (!card || !card.isConnected) { card = null; return; }
+      S.dragging = true;
+      startY = y + window.scrollY; startTop = card.getBoundingClientRect().top + window.scrollY;
+      card.classList.add('lifted'); document.body.classList.add('dragging');
+      if (navigator.vibrate) { try { navigator.vibrate(25); } catch (e) { /* not allowed */ } }
+    }
+    function move(ev) {
+      if (!card) return;
+      var y = pointY(ev);
+      if (!S.dragging) {                             // still waiting: a scroll or swipe cancels the hold
+        if (Math.abs(y - y0) > SLOP || Math.abs(pointX(ev) - x0) > SLOP) cancelHold();
+        return;
+      }
+      if (ev.cancelable) ev.preventDefault();        // the page doesn't scroll while a card is held
+      if (y < 70) window.scrollBy(0, -10); else if (y > window.innerHeight - 150) window.scrollBy(0, 10);
+      var want = startTop + (y + window.scrollY - startY);
+      var h = card.offsetHeight, prev = card.previousElementSibling, next = card.nextElementSibling;
+      card.style.transform = '';
+      if (prev) { var pr = prev.getBoundingClientRect(); if (want < pr.top + window.scrollY + pr.height / 2) list.insertBefore(card, prev); }
+      if (next) { var nr = next.getBoundingClientRect(); if (want + h > nr.top + window.scrollY + nr.height / 2) list.insertBefore(next, card); }
+      var natural = card.getBoundingClientRect().top + window.scrollY;
+      card.style.transform = 'translateY(' + (want - natural) + 'px)';
+    }
+    function up() {
+      if (!S.dragging) { cancelHold(); return; }
+      var order = Array.prototype.map.call(list.children, function (c) { return c.getAttribute('data-shop') || null; });
+      card.classList.remove('lifted'); card.style.transform = ''; document.body.classList.remove('dragging');
+      card = null; S.dragging = false; S.renderLater = false;
+      swallowClick = true; setTimeout(function () { swallowClick = false; }, 400);
+      if (order.indexOf(null) < 0) {                 // "Any shop" isn't showing: keep its place
+        var old = shopOrder(), at = old.indexOf(null), before = old.slice(0, at).filter(function (id) { return id; });
+        var k = 0; for (var i = 0; i < order.length; i++) if (before.indexOf(order[i]) >= 0) k = i + 1;
+        order.splice(k, 0, null);
+      }
+      saveShopOrder(order);
+    }
+    document.addEventListener('touchstart', down, { passive: true });
+    document.addEventListener('touchmove', move, { passive: false });
+    document.addEventListener('touchend', up); document.addEventListener('touchcancel', up);
+    document.addEventListener('mousedown', down);
+    document.addEventListener('mousemove', move);
+    document.addEventListener('mouseup', up);
+    document.addEventListener('contextmenu', function (ev) { if (card) ev.preventDefault(); });
+    document.addEventListener('click', function (ev) {   // letting go of a card isn't a tap on it
+      if (swallowClick) { swallowClick = false; ev.stopPropagation(); ev.preventDefault(); }
+    }, true);
+  })();
 
   document.addEventListener('click', function (ev) {
     var el = ev.target.closest('[data-act]');

@@ -116,6 +116,10 @@ function localNow(timeZone: string): { date: string; minutes: number } {
   }).formatToParts(new Date()).map((p) => [p.type, p.value]));
   return { date: `${parts.year}-${parts.month}-${parts.day}`, minutes: Number(parts.hour) * 60 + Number(parts.minute) };
 }
+function previousDay(ymd: string): string {
+  const [y, m, d] = ymd.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d - 1)).toISOString().slice(0, 10);
+}
 function toMinutes(t: string): number {
   const [h, m] = t.split(':').map(Number);
   return h * 60 + m;
@@ -197,7 +201,7 @@ Deno.serve(async (req) => {
   const { data: claimed } = await db.from('tasks')
     .update({ reminded_at: nowIso })
     .eq('status', 'open').is('reminded_at', null).lte('remind_at', nowIso)
-    .select('id, household_id, title, assignee_id, remind_at');
+    .select('id, household_id, title, assignee_id, remind_at, is_reminder');
   for (const t of claimed ?? []) {
     // Don't fire reminders that are more than 2 hours late (e.g. after downtime).
     if (Date.now() - new Date(t.remind_at).getTime() > 2 * 3600 * 1000) { stats.skippedStale++; continue; }
@@ -209,7 +213,7 @@ Deno.serve(async (req) => {
     }
     stats.reminders++;
     await notify(recipients, {
-      title: t.assignee_id ? 'Reminder' : 'Up for grabs',
+      title: t.assignee_id || t.is_reminder ? 'Reminder' : 'Up for grabs',
       body: t.title,
       url: './',
       tag: `task-${t.id}`,
@@ -233,9 +237,13 @@ Deno.serve(async (req) => {
   return new Response(JSON.stringify(stats), { headers: { 'Content-Type': 'application/json' } });
 
   async function morningSummary(h: { id: string; timezone: string; morning_summary_time: string; last_summary_on: string | null }) {
-    const now = localNow(h.timezone);
+    const clock = localNow(h.timezone);
     const start = toMinutes(h.morning_summary_time);
-    if (now.minutes < start || now.minutes > start + 120) return;           // only within 2 h of the set time
+    // only within 2 h of the set time; a late time (say 23:00) runs on past midnight
+    const since = (clock.minutes - start + 1440) % 1440;
+    if (since > 120) return;
+    // the summary belongs to the day it was set for, even when it goes out just after midnight
+    const now = { date: clock.minutes >= start ? clock.date : previousDay(clock.date), minutes: clock.minutes };
     if (h.last_summary_on && h.last_summary_on >= now.date) return;
     const { data: won } = await db.from('households').update({ last_summary_on: now.date })
       .eq('id', h.id).or(`last_summary_on.is.null,last_summary_on.lt.${now.date}`).select('id');
@@ -243,7 +251,7 @@ Deno.serve(async (req) => {
 
     const [{ data: members }, { data: tasks }, { data: chores }, { data: choreTicks }] = await Promise.all([
       db.from('members').select('id, display_name').eq('household_id', h.id).not('user_id', 'is', null),
-      db.from('tasks').select('title, assignee_id, due_on').eq('household_id', h.id).eq('status', 'open')
+      db.from('tasks').select('title, assignee_id, due_on, due_time, is_reminder').eq('household_id', h.id).eq('status', 'open')
         .or(`due_on.is.null,due_on.eq.${now.date}`),
       // the household's chores and this month's ticks (days: 1 = Monday ... 7 = Sunday, household time zone)
       db.from('chores').select('id, title, member_id, due_time, days, repeat, month_week, every_months, created_at').eq('household_id', h.id),
@@ -253,13 +261,18 @@ Deno.serve(async (req) => {
     const today = ((chores ?? []) as Chore[]).filter((c) => choreDueToday(c, now.date, ticks))
       .sort((a, b) => (a.due_time ?? '99').localeCompare(b.due_time ?? '99'));
     const tickFor = (c: Chore) => ticks.find((t) => t.chore_id === c.id && t.on_date === (c.repeat === 'monthly' ? now.date.slice(0, 8) + '01' : now.date));
-    const grabs = (tasks ?? []).filter((t) => !t.assignee_id).length +
+    // reminders (things happening today) go to everyone; the rest are tasks
+    const happening = (tasks ?? []).filter((t) => t.is_reminder && t.due_on === now.date)
+      .sort((a, b) => (a.due_time ?? '99').localeCompare(b.due_time ?? '99')).map((t) => t.title);
+    const todo = (tasks ?? []).filter((t) => !t.is_reminder);
+    const grabs = todo.filter((t) => !t.assignee_id).length +
       today.filter((c) => !c.member_id && !tickFor(c)?.claimed_by && !tickFor(c)?.done).length;
     for (const m of members ?? []) {
-      const mine = (tasks ?? []).filter((t) => t.assignee_id === m.id).map((t) => t.title)
+      const mine = todo.filter((t) => t.assignee_id === m.id).map((t) => t.title)
         .concat(today.filter((c) => c.member_id === m.id || (!c.member_id && tickFor(c)?.claimed_by === m.id)).map((c) => c.title));
-      if (!mine.length && !grabs) continue;                                   // nothing to say: stay quiet
+      if (!mine.length && !grabs && !happening.length) continue;              // nothing to say: stay quiet
       const parts = [];
+      if (happening.length) parts.push(`Happening: ${listTitles(happening)}`);
       if (mine.length) parts.push(`Today: ${listTitles(mine)}`);
       if (grabs) parts.push(`${grabs} up for grabs`);
       stats.summaries++;
