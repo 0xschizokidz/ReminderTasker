@@ -2,7 +2,8 @@
 // Runs every minute (scheduled by cron.sql). Sends only these notifications:
 //   1. the daily morning summary (per household, at morning_summary_time)
 //   2. set-time reminders (tasks whose remind_at has arrived)
-//   3. to parents: a kid asked for a reward (owner's call, 6 Dec 2026)
+//   3. to parents: a kid asked for a reward, or kids teamed up for one (owner's call, 6 and 9 Dec 2026)
+//      and to a kid: a brother or sister wants to team up for a reward (owner's call, 9 Dec 2026)
 //   4. to a kid: their timed reward (say 1 hour of screen time) is over
 // Nothing else: no overdue, repeat or on-assignment notifications.
 // It also adds the perfect-day bonus star once a day, just after midnight.
@@ -171,7 +172,7 @@ Deno.serve(async (req) => {
     return new Response('VAPID secrets missing', { status: 500 });
   }
 
-  const stats = { reminders: 0, summaries: 0, rewardAsks: 0, timesUp: 0, perfectDays: 0, sent: 0, failed: 0, expiredSubs: 0, skippedStale: 0, householdErrors: 0 };
+  const stats = { reminders: 0, summaries: 0, rewardAsks: 0, teamInvites: 0, timesUp: 0, perfectDays: 0, sent: 0, failed: 0, expiredSubs: 0, skippedStale: 0, householdErrors: 0 };
   const subsCache = new Map<string, Sub[]>();
 
   async function subsFor(memberIds: string[]): Promise<Sub[]> {
@@ -238,20 +239,59 @@ Deno.serve(async (req) => {
   }
 
   // ---- 3. Reward requests: a kid asked for a privilege, tell the parents (owner's call) ----
+  // A team ask (kids sharing the cost, same group_id) is told once, after everyone on the team said yes.
   const { data: asks } = await db.from('star_requests')
     .update({ notified_at: nowIso })
-    .eq('status', 'pending').is('notified_at', null)
+    .eq('status', 'pending').is('notified_at', null).is('group_id', null)
     .select('id, household_id, member_id, title, stars');
-  for (const r of asks ?? []) {
+  const { data: teamRows } = await db.from('star_requests')
+    .select('group_id').eq('status', 'pending').is('notified_at', null).not('group_id', 'is', null);
+  const teams: { id: string; household_id: string; names: string[]; title: string; stars: number }[] = [];
+  for (const g of new Set<string>((teamRows ?? []).map((r) => r.group_id as string))) {
+    const { data: all } = await db.from('star_requests').select('status').eq('group_id', g);
+    if ((all ?? []).some((r) => r.status === 'invited')) continue;            // someone hasn't said yes yet
+    const { data: mine } = await db.from('star_requests').update({ notified_at: nowIso })
+      .eq('group_id', g).eq('status', 'pending').is('notified_at', null)
+      .select('id, household_id, member_id, title, stars');
+    if (!mine?.length) continue;                                              // another run took it
+    const { data: ms } = await db.from('members').select('id, display_name').eq('household_id', mine[0].household_id);
+    teams.push({ id: g, household_id: mine[0].household_id, title: mine[0].title,
+      stars: mine.reduce((n, r) => n + r.stars, 0),
+      names: mine.map((r) => (ms ?? []).find((m) => m.id === r.member_id)?.display_name ?? 'A kid') });
+  }
+  const asksAll = (asks ?? []).map((r) => ({ id: r.id, household_id: r.household_id, title: r.title, stars: r.stars, names: [r.member_id as string], solo: true }))
+    .concat(teams.map((t) => ({ ...t, solo: false })));
+  for (const r of asksAll) {
     const { data: ms } = await db.from('members').select('id, display_name, role').eq('household_id', r.household_id);
-    const kid = (ms ?? []).find((m) => m.id === r.member_id);
+    const who = r.solo ? [(ms ?? []).find((m) => m.id === r.names[0])?.display_name ?? 'A kid'] : r.names;
     const parents = (ms ?? []).filter((m) => m.role === 'adult').map((m) => m.id);
     stats.rewardAsks++;
     await notify(parents, {
-      title: 'Reward request',
-      body: `${kid?.display_name ?? 'A kid'} asks for ${r.title} (${r.stars} ★)`,
+      title: r.solo ? 'Reward request' : 'Team reward request',
+      body: `${who.join(' and ')} ${who.length > 1 ? 'ask' : 'asks'} for ${r.title} (${r.stars} ★)`,
       url: './',
       tag: `ask-${r.id}`,
+    });
+  }
+
+  // ---- 3a. Team rewards: tell each invited kid someone wants to team up (owner's call, 9 Dec 2026) ----
+  const { data: invites } = await db.from('star_requests')
+    .update({ invite_notified_at: nowIso })
+    .eq('status', 'invited').is('invite_notified_at', null)
+    .select('id, household_id, member_id, group_id, title, stars');
+  for (const r of invites ?? []) {
+    const [{ data: team }, { data: ms }] = await Promise.all([
+      db.from('star_requests').select('member_id').eq('group_id', r.group_id),
+      db.from('members').select('id, display_name').eq('household_id', r.household_id),
+    ]);
+    const others = (team ?? []).filter((x) => x.member_id !== r.member_id)
+      .map((x) => (ms ?? []).find((m) => m.id === x.member_id)?.display_name ?? 'Someone');
+    stats.teamInvites++;
+    await notify([r.member_id], {
+      title: 'Team up?',
+      body: `${others.join(' and ')} ${others.length > 1 ? 'want' : 'wants'} to team up for ${r.title}. Your share: ${r.stars} ★`,
+      url: './',
+      tag: `invite-${r.id}`,
     });
   }
 

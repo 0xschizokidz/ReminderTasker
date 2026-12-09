@@ -236,6 +236,10 @@ select public.expect_error(format($$insert into star_bonus(household_id,member_i
 -- up for grabs task, grabbed by the kid = 2 stars
 insert into tasks(household_id,title) values (:'hh','Sweep porch') returning id as tg \gset
 insert into chores(household_id,member_id,title,days,needs_check) values (:'hh',:'kid','Clean room','{1,2,3,4,5,6,7}',true) returning id as cn \gset
+-- parent sets a star value: a 5-star task, a 3-star chore
+insert into tasks(household_id,title,assignee_id,stars) values (:'hh','Wash the car',:'kid',5) returning id as t5 \gset
+insert into chores(household_id,member_id,title,days,stars) values (:'hh',:'kid','Fold laundry','{1,2,3,4,5,6,7}',3) returning id as c3 \gset
+select public.expect_error(format($$insert into tasks(household_id,title,stars) values (%L,'x',50)$$, :'hh'),'star value at most 20');
 reset role;
 select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-0000000000c2',false), set_config('request.jwt.claims','{"is_anonymous":true}',false);
 set role authenticated;
@@ -257,6 +261,20 @@ select public.assert(not exists (select 1 from star_requests where id=:'rqt'),'k
 update tasks set assignee_id=:'kid' where id=:'tg';
 update tasks set status='done' where id=:'tg';
 select public.assert((select stars from star_events where source='task' and source_id=:'tg')=2,'grabbed task earns 2');
+-- star values: a kid can't set or change them
+insert into tasks(household_id,title,assignee_id,stars) values (:'hh','Kid made',:'kid',20) returning id as tk \gset
+select public.assert((select stars from tasks where id=:'tk') is null,'kid cannot set a star value');
+update tasks set stars=20 where id=:'t5';
+select public.assert((select stars from tasks where id=:'t5')=5,'kid cannot change a star value');
+update chores set stars=20 where id=:'c3';                       -- parents-only table: changes nothing
+select public.assert((select stars from chores where id=:'c3')=3,'chore value unchanged');
+update tasks set status='done' where id=:'t5';
+select public.assert((select stars from star_events where source='task' and source_id=:'t5')=5,'5-star task earns 5');
+insert into chore_done(household_id,chore_id,on_date) values (:'hh',:'c3',current_date) returning id as d3 \gset
+select public.assert((select stars from star_events where source='chore' and source_id=:'d3')=3,'3-star chore earns 3');
+update chore_done set done=false where id=:'d3';
+update tasks set status='open' where id=:'t5';
+delete from tasks where id=:'tk';
 insert into chore_done(household_id,chore_id,on_date) values (:'hh',:'cn',current_date) returning id as dn \gset
 select public.assert((select confirmed_by from chore_done where id=:'dn') is null,'kid tick waits for a parent');
 select public.assert(not exists (select 1 from star_events where source='chore' and source_id=:'dn'),'no star until checked');
@@ -287,6 +305,56 @@ set role authenticated;
 select public.assert((select count(*) from public.star_totals(:'hh'))=0 and (select count(*) from star_events)=0 and (select count(*) from privileges)=0,'stranger sees no stars');
 reset role;
 
+-- Team rewards: Khayla and Fateh share a 7-star reward (Khayla pays the odd star: 4 + 3)
+insert into auth.users values ('00000000-0000-0000-0000-0000000000c3');
+insert into members(household_id,display_name,role,avatar_color,user_id) values (:'hh','Fateh','child','#8BD3A8','00000000-0000-0000-0000-0000000000c3') returning id as fa \gset
+insert into star_bonus(household_id,member_id,stars,reason) values (:'hh',:'fa',5,'Head start');
+select public.star_balance(:'kid') as kb \gset
+select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-00000000000a',false), set_config('request.jwt.claims','{"is_anonymous":false}',false);
+set role authenticated;
+insert into privileges(household_id,title,stars,shareable) values (:'hh','Movie night',7,true) returning id as pteam \gset
+reset role;
+select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-0000000000c2',false), set_config('request.jwt.claims','{"is_anonymous":true}',false);
+set role authenticated;
+select public.expect_error(format($$select public.ask_reward(%L, null, array[%L]::uuid[])$$, :'pv', :'fa'),'a reward not marked for teams cannot be shared');
+select public.expect_error(format($$select public.ask_reward(%L, null, array[%L]::uuid[])$$, :'pteam', :'mum'),'team up with kids only');
+select public.ask_reward(:'pteam', null, array[:'fa']::uuid[]) as tq \gset
+select id as fq from star_requests where group_id=(select group_id from star_requests where id=:'tq') and member_id=:'fa' \gset
+select public.assert((select stars from star_requests where id=:'tq')=4 and (select status from star_requests where id=:'tq')='pending','asker pays the bigger share');
+select public.assert((select stars from star_requests where id=:'fq')=3 and (select status from star_requests where id=:'fq')='invited','partner is invited with the rest');
+select public.assert((select invite_notified_at from star_requests where id=:'fq') is null,'invite not yet told');
+select public.expect_error(format($$select public.ask_reward(%L, null, array[%L]::uuid[])$$, :'pteam', :'fa'),'no second team ask while one is open');
+delete from star_requests where id=:'tq';
+select public.assert(exists (select 1 from star_requests where id=:'tq'),'a shared ask is not deleted directly');
+select public.expect_error(format($$select public.answer_share(%L,true)$$, :'fq'),'cannot answer for your sibling');
+reset role;
+select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-00000000000a',false), set_config('request.jwt.claims','{"is_anonymous":false}',false);
+set role authenticated;
+select public.expect_error(format($$select public.decide_reward(%L,true)$$, :'tq'),'parent waits until the team said yes');
+reset role;
+select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-0000000000c3',false), set_config('request.jwt.claims','{"is_anonymous":true}',false);
+set role authenticated;
+select public.answer_share(:'fq', true);
+select public.assert((select status from star_requests where id=:'fq')='pending','partner said yes');
+reset role;
+select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-00000000000a',false), set_config('request.jwt.claims','{"is_anonymous":false}',false);
+set role authenticated;
+select public.decide_reward(:'tq', true);
+select public.assert((select count(*) from star_requests where group_id=(select group_id from star_requests where id=:'tq') and status='approved')=2,'approving approves the whole team');
+select public.assert((select balance from public.star_totals(:'hh') where member_id=:'kid') = :kb - 4 and (select balance from public.star_totals(:'hh') where member_id=:'fa') = 2,'each kid pays their share');
+select public.undo_reward(:'fq');
+select public.assert((select balance from public.star_totals(:'hh') where member_id=:'kid') = :kb and (select balance from public.star_totals(:'hh') where member_id=:'fa') = 5,'undo gives every share back');
+reset role;
+select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-0000000000c3',false), set_config('request.jwt.claims','{"is_anonymous":true}',false);
+set role authenticated;
+select public.ask_reward(:'pteam', null, array[:'kid']::uuid[]) as tq2 \gset
+reset role;
+select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-0000000000c2',false), set_config('request.jwt.claims','{"is_anonymous":true}',false);
+set role authenticated;
+select public.answer_share((select id from star_requests where group_id=(select group_id from star_requests where id=:'tq2') and member_id=:'kid'), false);
+select public.assert((select count(*) from star_requests where group_id=(select group_id from star_requests where id=:'tq2') and status='declined')=2,'a no calls off the whole team ask');
+reset role;
+
 -- Dad signs in by email and joins
 select set_config('request.jwt.claim.sub','00000000-0000-0000-0000-00000000000b',false), set_config('request.jwt.claims','{"is_anonymous":false}',false);
 set role authenticated;
@@ -295,7 +363,7 @@ select public.assert(public.is_adult(:'hh'),'dad is adult');
 select public.assert((select count(*) from push_subscriptions)=0,'dad cannot see kid subs');
 select public.assert((select display_name from members where id=:'mum')='Mum','mum not renamed by kid');
 delete from members where id=:'mum';  -- allowed now (dad remains)
-select public.assert((select count(*) from members where household_id=:'hh')=2,'mum removed');
+select public.assert((select count(*) from members where household_id=:'hh')=3,'mum removed (dad, Khayla and Fateh left)');
 reset role;
 -- cascade delete of household works with the keep-an-adult trigger
 delete from households where id=:'hh';

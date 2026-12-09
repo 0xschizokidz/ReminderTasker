@@ -6,7 +6,20 @@
 
   var CFG = window.APP_CONFIG || {};
   var APP_NAME = CFG.APP_NAME || 'Family';
-  var VERSION = 'mvp-10';
+  var VERSION = 'mvp-11';
+  // "What's new": shown once on each phone after an update (newest first; add one entry per
+  // release with VERSION). Each line is for everyone, or only parents ('adult') or kids ('child').
+  var NOTES = [
+    { v: 'mvp-11', date: '9 Dec 2026', items: [
+      { t: 'What&#39;s new: after each update, this card shows what changed. Tap ✕ to close it. See it again any time in Family → What&#39;s new.' },
+      { t: 'Stars per job: when you add or edit a task or chore, pick how many stars it&#39;s worth under <b>Stars for kids</b> (Usual, 1, 2, 3, 5 or 10 ★). Only parents can set it.', for: 'adult' },
+      { t: 'Some jobs are now worth more stars. Look for the <b>+★</b> on each task and chore to see what it earns.', for: 'child' },
+      { t: 'Team rewards: mark a reward <b>Kids can team up</b> (Family → Rewards). Kids can then share the cost: one asks and picks who joins, the others say yes, and you approve once for everyone.', for: 'adult' },
+      { t: 'Team up! Rewards marked <b>team</b> can be shared with your brothers and sisters. Tap Ask for it, pick who joins, and you each pay part of the stars. They get a notification to say yes.', for: 'child' },
+      { t: 'Tick something off and watch the stars fly! Finish everything for the day for a big surprise.', for: 'child' },
+      { t: 'Finished chores fold into one "✓ done" line on Today, so the list gets shorter as you go. Tap it to see them again.' }
+    ] }
+  ];
   var COLORS = ['#B9A8FF', '#FF8A7A', '#3DCBA8', '#FFC93C', '#7FC8F8', '#F7A8D8', '#A8E06C', '#FFB36B'];
   // Looks each person can pick for their own phone (styles.css has the details).
   // mini = colours for the little preview; bar = the phone's status bar colour.
@@ -153,6 +166,8 @@
     weekOffset: 0,             // Chores tab: 0 = the 7 days around today, -1 = a week back, 1 = a week ahead
     forWho: null,              // quick-add assignee (null = anyone)
     showEarlier: false,
+    showDoneChores: false,     // Today: finished chores folded away until tapped
+    justDone: {},              // chore ids ticked a moment ago (fold after the tick shows)
     dragging: false,           // Shopping: a parent is moving a shop card (renders wait until they let go)
     sheet: null,
     outbox: LS.get('outbox', []),
@@ -290,7 +305,7 @@
         sb.from('chore_done').select('*').eq('household_id', hhId).gte('on_date', addDays(todayStr(), -60)),
         sb.from('shops').select('*').eq('household_id', hhId).order('created_at'),
         sb.from('privileges').select('*').eq('household_id', hhId).order('stars'),
-        sb.from('star_requests').select('*').eq('household_id', hhId).or('status.eq.pending,created_at.gte.' + since).order('created_at'),
+        sb.from('star_requests').select('*').eq('household_id', hhId).or('status.in.(pending,invited),created_at.gte.' + since).order('created_at'),
         sb.from('star_bonus').select('*').eq('household_id', hhId).gte('created_at', since).order('created_at'),
         sb.from('star_events').select('*').eq('household_id', hhId).gte('created_at', since).order('created_at'),
         sb.rpc('star_totals', { p_household: hhId })
@@ -382,7 +397,7 @@
   function refreshRequests() {
     if (!S.hh) return Promise.resolve();
     var since = new Date(Date.now() - 60 * 864e5).toISOString();
-    return sb.from('star_requests').select('*').eq('household_id', S.hh.id).or('status.eq.pending,created_at.gte.' + since).order('created_at')
+    return sb.from('star_requests').select('*').eq('household_id', S.hh.id).or('status.in.(pending,invited),created_at.gte.' + since).order('created_at')
       .then(function (r) { if (!r.error) { S.requests = r.data; saveCache(); render(); } refreshStars(); });
   }
 
@@ -492,7 +507,7 @@
         var m = memberById(c.assignee_id); return m ? esc(m.display_name) + (c.status === 'done' ? ' ✓' : '') : null;
       }).filter(function (v) { return v; });
       if (others.length) bits.push('with ' + others.join(', '));
-      if (isKid() && x.assignee_id === S.me.id && !x.is_reminder) bits.push(starTag(x.grabbed ? 2 : 1));
+      if (!x.is_reminder && ((isKid() && x.assignee_id === S.me.id) || (isAdult() && x.stars && (!who || who.role === 'child')))) bits.push(starTag(taskStars(x)));
       if (x.due_on && x.due_on !== todayStr()) bits.push(fmtDay(x.due_on));
       if (detail) {
         if (x.due_time) bits.push(fmtTime(x.due_time));
@@ -523,7 +538,7 @@
   }
   function grabCard(x) {
     return '<div class="card grab"><div class="body" data-act="edit-task" data-id="' + x.id + '"><div class="t">' + esc(x.title) + '</div>' +
-      '<div class="m">Up for grabs' + (x.due_time ? ' · ' + fmtTime(x.due_time) : '') + (isKid() ? ' · ' + starTag(2) : '') + '</div></div>' +
+      '<div class="m">Up for grabs' + (x.due_time ? ' · ' + fmtTime(x.due_time) : '') + (isKid() || x.stars ? ' · ' + starTag(taskStars(x, true)) : '') + '</div></div>' +
       '<button class="btn" data-act="grab" data-id="' + x.id + '">Grab it</button></div>';
   }
 
@@ -546,7 +561,7 @@
     var h = '<div class="head"><h1>' + greeting() + '</h1>' +
       '<div class="headbtns">' + (n ? '<span class="pill">' + starSvg() + n + ' day streak</span>' : '') + (isKid() ? starPill(S.me.id) : '') + '</div></div>';
     h += '<div class="card progress">' + ring(m.done, m.total) + '<div><div class="head2">' + head + '</div><div class="sub2">' + sub + '</div></div></div>';
-    h += goalCard() + askCards() + inUseCards() + checkCards();
+    h += inviteCards() + goalCard() + askCards() + inUseCards() + checkCards();
 
     if (m.reminders.length) {
       h += '<h2>Happening today</h2><div class="stack">' + m.reminders.map(function (x) { return reminderCard(x); }).join('') + '</div>';
@@ -558,7 +573,16 @@
     }
     if (m.chores.length) {
       var td = todayStr();
-      h += '<h2>Chores today</h2><div class="stack">' + m.chores.map(function (c) { return choreCard(c, td); }).join('') + '</div>';
+      // finished chores fold into one "✓ N done" line so a long list shrinks as the day goes (owner, 9 Dec 2026)
+      var folded = function (c) { return isChoreDone(c, td) && !S.justDone[c.id]; };
+      var openC = m.chores.filter(function (c) { return !folded(c); });
+      var doneC = m.chores.filter(folded);
+      h += '<h2>Chores today</h2><div class="stack">' + openC.map(function (c) { return choreCard(c, td); }).join('');
+      if (doneC.length) {
+        h += '<button class="link donefold" data-act="toggle-done-chores" aria-expanded="' + !!S.showDoneChores + '">&#10003; ' + doneC.length + ' done ' + (S.showDoneChores ? '▴' : '▾') + '</button>';
+        if (S.showDoneChores) h += doneC.map(function (c) { return choreCard(c, td); }).join('');
+      }
+      h += '</div>';
     }
     h += kidsChoresCard();
     if (m.grabs.length || m.grabChores.length) {
@@ -581,6 +605,21 @@
   function privilegeById(id) { for (var i = 0; i < S.privileges.length; i++) if (S.privileges[i].id === id) return S.privileges[i]; return null; }
   function privilegesSorted() { return S.privileges.slice().sort(function (a, b) { return a.stars - b.stars || a.title.localeCompare(b.title); }); }
   function starTag(n) { return '<span class="earn">+' + n + ' ★</span>'; }
+  // what a job is worth: the value a parent set, else 1 (2 for an up-for-grabs job)
+  function taskStars(x, grab) { return x.stars || (grab || x.grabbed ? 2 : 1); }
+  function choreStars(c) { return c.stars || (c.member_id ? 1 : 2); }
+  // parents only: how many stars a job is worth ("Usual" = 1, or 2 when up for grabs)
+  var STAR_CHOICES = [[1, '1'], [2, '2'], [3, '3'], [5, '5'], [10, '10']];
+  function starsField(cur) {
+    function pill(v, label) {
+      var on = String(v) === String(cur || '');
+      return '<button type="button" class="pill' + (on ? ' sel' : ' white') + '" data-act="pick-stars" data-v="' + v + '" aria-pressed="' + on + '">' + label + '</button>';
+    }
+    return '<div class="field">Stars for kids<div class="pills wrap">' + pill('', 'Usual') +
+      STAR_CHOICES.map(function (o) { return pill(o[0], o[1] + ' ★'); }).join('') + '</div>' +
+      '<span class="muted small">' + (cur ? 'A kid earns ' + cur + ' ★ for doing it. Only parents can change this.'
+        : 'Usual: 1 ★, or 2 ★ when it&#39;s up for grabs. Only parents can change this.') + '</span></div>';
+  }
   // ---- timed rewards (say 1 hour of screen time) ----
   var LENGTHS = [['', 'Not timed'], ['15', '15 min'], ['30', '30 min'], ['45', '45 min'], ['60', '1 hour'], ['90', '1½ hours'], ['120', '2 hours'], ['180', '3 hours']];
   function lengthText(min) {
@@ -605,10 +644,11 @@
   function rewardSlot(r) { return r.starts_at && r.minutes ? slotText(new Date(r.starts_at).getTime(), r.minutes) : ''; }
   // approved timed rewards from now until the end of today (and those that finished in the last hour)
   function rewardsInUse() {
-    var now = Date.now(), t = todayStr();
+    var now = Date.now(), t = todayStr(), seenTeam = {};
     return S.requests.filter(function (r) {
       if (r.status !== 'approved' || !r.starts_at || !r.minutes) return false;
       if (isKid() && r.member_id !== S.me.id) return false;
+      if (!isKid() && r.group_id) { if (seenTeam[r.group_id]) return false; seenTeam[r.group_id] = true; }
       var st = new Date(r.starts_at).getTime(), en = st + r.minutes * 60000;
       return en > now - 3600000 && dayOf(st) <= t;
     }).sort(function (a, b) { return a.starts_at.localeCompare(b.starts_at); });
@@ -623,7 +663,8 @@
       var state = now < st ? 'Starts ' + clockOf(st) : now < en ? 'Now · ' + Math.max(1, Math.ceil((en - now) / 60000)) + ' min left' : 'Finished ' + clockOf(en);
       var cls = now < st ? '' : now < en ? ' live' : ' calm';
       return '<div class="card inuse' + cls + '">' + avatar(kid) + '<div class="body"><div class="t">' + esc(r.title) + '</div>' +
-        '<div class="m">' + (isKid() ? '' : esc(kid ? kid.display_name : '') + ' · ') + slotText(st, r.minutes) + '</div></div>' +
+        '<div class="m">' + (isKid() ? (r.group_id ? 'With ' + esc(names(teamOf(r).filter(function (x) { return x.member_id !== S.me.id; }).map(function (x) { return x.member_id; }))) + ' · ' : '')
+          : esc(r.group_id ? teamText(r) : kid ? kid.display_name : '') + ' · ') + slotText(st, r.minutes) + '</div></div>' +
         '<span class="usestate">' + state + '</span></div>';
     }).join('') + '</div>';
   }
@@ -652,14 +693,42 @@
     try { return new Date(ms).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: hhTz() }); }
     catch (e) { var d = new Date(ms); return pad(d.getHours()) + ':' + pad(d.getMinutes()); }
   }
-  function sendAsk(id, startsAt) {
+  function sendAsk(id, startsAt, withIds) {
     if (!S.online) { toast('You need to be online to ask.'); return; }
-    sb.rpc('ask_reward', startsAt ? { p_privilege: id, p_starts_at: startsAt } : { p_privilege: id }).then(function (r) {
+    var args = { p_privilege: id };
+    if (startsAt) args.p_starts_at = startsAt;
+    if (withIds && withIds.length) args.p_with = withIds;
+    sb.rpc('ask_reward', args).then(function (r) {
       if (r.error) { toast(r.error.message); render(); return; }
       S.sheet = S.sheet && S.sheet.type === 'ask' ? { type: 'rewards', member: S.me.id } : S.sheet;
-      toast('Asked! A parent will see it.');
+      toast(withIds && withIds.length ? 'Asked! Waiting for ' + names(withIds) + ' to say yes.' : 'Asked! A parent will see it.');
       refreshRequests();
     });
+  }
+  // ---- team rewards: kids share the cost (one star_requests row each, joined by group_id) ----
+  function canTeam(pv) { return !!(pv && pv.shareable && kidsList().length > 1); }
+  function splitOf(stars, n) { var each = Math.floor(stars / n); return { mine: stars - each * (n - 1), each: each }; }
+  function names(ids) {
+    var list = ids.map(function (id) { var m = memberById(id); return m ? m.display_name : 'someone'; });
+    return list.length > 1 ? list.slice(0, -1).join(', ') + ' and ' + list[list.length - 1] : list.join('');
+  }
+  function teamOf(r) { return r.group_id ? S.requests.filter(function (x) { return x.group_id === r.group_id; }) : [r]; }
+  function teamText(r) { return names(teamOf(r).map(function (x) { return x.member_id; })); }
+  // kids: someone asked you to team up
+  function inviteCards() {
+    if (!isKid()) return '';
+    var mine = S.requests.filter(function (r) { return r.status === 'invited' && r.member_id === S.me.id; });
+    if (!mine.length) return '';
+    var bal = starsOf(S.me.id);
+    return '<h2>Team up?</h2><div class="stack">' + mine.map(function (r) {
+      var others = teamOf(r).filter(function (x) { return x.member_id !== S.me.id; }).map(function (x) { return x.member_id; });
+      var short = bal < r.stars;
+      return '<div class="card block ask"><div class="askline">' + avatar(memberById(others[0])) + '<div><b>' + esc(names(others)) + '</b> ' +
+        (others.length > 1 ? 'want' : 'wants') + ' to team up for <b>' + esc(r.title) + '</b>' +
+        '<div class="m">' + (r.starts_at ? '<b>' + rewardSlot(r) + '</b> · ' : '') + 'Your share: ' + r.stars + ' ★ · you have ' + bal + (short ? ' (not enough yet)' : '') + '</div></div></div>' +
+        '<div class="row"><button class="btn" data-act="share-answer" data-id="' + r.id + '" data-v="1"' + (short ? ' disabled' : '') + '>Yes, chip in</button>' +
+        '<button class="btn white" data-act="share-answer" data-id="' + r.id + '" data-v="0">No thanks</button></div></div>';
+    }).join('') + '</div>';
   }
 
   // the kid's savings goal (pinned on this phone)
@@ -675,9 +744,26 @@
   // parents: kids asking for a reward
   function askCards() {
     if (!isAdult()) return '';
-    var asks = pendingAsks();
+    var seenTeam = {};
+    var asks = pendingAsks().filter(function (r) {
+      if (!r.group_id) return true;
+      if (seenTeam[r.group_id] || teamOf(r).some(function (x) { return x.status === 'invited'; })) return false;
+      return (seenTeam[r.group_id] = true);
+    });
     if (!asks.length) return '';
     return '<h2>Reward requests</h2><div class="stack">' + asks.map(function (r) {
+      if (r.group_id) {
+        var team = teamOf(r).filter(function (x) { return x.status === 'pending'; });
+        var tshort = team.some(function (x) { return starsOf(x.member_id) < x.stars; });
+        var total = team.reduce(function (n, x) { return n + x.stars; }, 0);
+        return '<div class="card block ask"><div class="askline">' + avatar(memberById(r.member_id)) + '<div><b>' + esc(teamText(r)) + '</b> team up for <b>' + esc(r.title) + '</b>' +
+          '<div class="m">' + (r.starts_at ? '<b>' + rewardSlot(r) + '</b> · ' : '') + total + ' ★: ' + team.map(function (x) {
+            var m = memberById(x.member_id), b = starsOf(x.member_id);
+            return esc(m ? m.display_name : '') + ' ' + x.stars + ' (has ' + b + ')';
+          }).join(', ') + (tshort ? ' · not enough now' : '') + '</div></div></div>' +
+          '<div class="row"><button class="btn" data-act="decide" data-id="' + r.id + '" data-v="1"' + (tshort ? ' disabled' : '') + '>Approve</button>' +
+          '<button class="btn white" data-act="decide" data-id="' + r.id + '" data-v="0">Not now</button></div></div>';
+      }
       var kid = memberById(r.member_id), bal = starsOf(r.member_id), short = bal < r.stars;
       return '<div class="card block ask"><div class="askline">' + avatar(kid) + '<div><b>' + esc(kid ? kid.display_name : 'A kid') + '</b> asks for <b>' + esc(r.title) + '</b>' +
         '<div class="m">' + (r.starts_at ? '<b>' + rewardSlot(r) + '</b> · ' : '') + r.stars + ' ★ · has ' + bal + (short ? ' (not enough now)' : '') + '</div></div></div>' +
@@ -905,7 +991,7 @@
       ? '<button class="chk' + (done ? ' on' : '') + '" data-act="chore-tick" data-id="' + c.id + '" data-d="' + t + '" aria-label="' + esc(c.title) + (done ? ': not done yet' : ': done this month') + '">' + (done ? '&#10003;' : '') + '</button>'
       : '';
     return '<div class="card mrow' + (done ? ' done' : '') + (active ? '' : ' calm') + '">' + avatar(who) +
-      '<div class="body"' + (isAdult() ? ' data-act="edit-chore" data-id="' + c.id + '"' : '') + '><div class="t">' + esc(c.title) + '</div><div class="m">' + meta + '</div></div>' + tick + '</div>';
+      '<div class="body"' + (isAdult() ? ' data-act="edit-chore" data-id="' + c.id + '"' : '') + '><div class="t">' + esc(c.title) + '</div><div class="m">' + meta + (c.stars ? ' · ' + starTag(c.stars) : '') + '</div></div>' + tick + '</div>';
   }
 
   function viewChores() {
@@ -957,7 +1043,7 @@
   function choreCard(c, ymd) {
     var done = isChoreDone(c, ymd), wait = waitingCheck(c, ymd);
     var meta = (c.due_time ? fmtTime(c.due_time) + ' · ' : '') + (!c.member_id ? 'Chore · you grabbed it' : isMonthly(c) ? 'Chore · this month' : 'Chore') +
-      (wait ? ' · waiting for a parent to check' : isKid() && !done ? ' · ' + starTag(c.member_id ? 1 : 2) : '');
+      (wait ? ' · waiting for a parent to check' : (isKid() || c.stars) && !done ? ' · ' + starTag(choreStars(c)) : '');
     return '<div class="card' + (done ? ' done' : '') + '">' + avatar(memberById(c.member_id) || S.me) +
       '<div class="body" data-act="tab" data-tab="chores"><div class="t">' + esc(c.title) + '</div>' +
       '<div class="m">' + meta + '</div></div>' +
@@ -966,7 +1052,7 @@
 
   function grabChoreCard(c) {
     return '<div class="card grab"><div class="body" data-act="tab" data-tab="chores"><div class="t">' + esc(c.title) + '</div>' +
-      '<div class="m">Chore · up for grabs' + (c.due_time ? ' · ' + fmtTime(c.due_time) : '') + (isMonthly(c) ? ' · this month' : '') + (isKid() ? ' · ' + starTag(2) : '') + '</div></div>' +
+      '<div class="m">Chore · up for grabs' + (c.due_time ? ' · ' + fmtTime(c.due_time) : '') + (isMonthly(c) ? ' · this month' : '') + (isKid() || c.stars ? ' · ' + starTag(choreStars(c)) : '') + '</div></div>' +
       '<button class="btn" data-act="chore-grab" data-id="' + c.id + '">Grab it</button></div>';
   }
 
@@ -1118,7 +1204,7 @@
       h += '<h2>Rewards</h2><p class="muted small">What kids can spend their stars on. They tap Ask for it; you approve.</p><div class="stack">' +
         (S.privileges.length ? privilegesSorted().map(function (pv) {
           return '<div class="card"><div class="body" data-act="edit-privilege" data-id="' + pv.id + '"><div class="t">' + esc(pv.title) + '</div>' +
-            '<div class="m">' + (pv.minutes ? lengthText(pv.minutes) + ' · ' : '') + pv.stars + ' ★ · tap to change</div></div></div>';
+            '<div class="m">' + (pv.minutes ? lengthText(pv.minutes) + ' · ' : '') + pv.stars + ' ★' + (pv.shareable ? ' · team' : '') + ' · tap to change</div></div></div>';
         }).join('') : '<div class="empty">No rewards yet. Add the first one, like 30 min screen time for 10 stars.</div>') + '</div>' +
         '<div class="row"><button class="btn white" data-act="new-privilege">+ Add a reward</button>' +
         (ks.length ? '<button class="btn white" data-act="give-bonus">+ Give bonus stars</button>' : '') + '</div>' +
@@ -1142,6 +1228,7 @@
     }).join('') + '</div><p class="muted small" style="margin:0">Only changes this phone. Everyone can pick their own.</p></div>';
 
     h += '<h2>This phone</h2><div class="card block stack">' + notifBlock() +
+      '<button class="btn white" data-act="open-news">What&#39;s new</button>' +
       '<button class="btn white" data-act="sign-out">Sign out</button></div>' +
       '<p class="muted small center">' + esc(APP_NAME) + ' · ' + VERSION + '</p>';
     return h;
@@ -1267,11 +1354,13 @@
       var due = x.due_on || '';
       if (!s.kind) s.kind = x.is_reminder ? 'reminder' : 'task';
       if (!s.people) s.people = groupOf(S.tasks, x).map(function (c) { return c.assignee_id; }).filter(function (v) { return v; });
+      if (!('stars' in s)) s.stars = x.stars || null;
       var isRem = s.kind === 'reminder';
       inner = '<h3>' + (isRem ? 'Edit reminder' : 'Edit task') + '</h3><form class="stack" data-form="task" data-id="' + x.id + '">' +
         kindPicker(isRem) +
         '<label class="field">What<input name="title" maxlength="120" required value="' + esc(x.title) + '"></label>' +
         (isRem ? '' : whoField()) +
+        (isRem || !isAdult() ? '' : starsField(s.stars)) +
         '<label class="field">Day<input type="date" id="due-date" name="due_on"' + (isRem ? ' required' : '') + ' value="' + esc(due) + '"></label>' +
         '<div class="pills"><button type="button" class="pill white" data-act="set-day" data-v="' + todayStr() + '">Today</button>' +
         '<button type="button" class="pill white" data-act="set-day" data-v="' + addDays(todayStr(), 1) + '">Tomorrow</button>' +
@@ -1290,6 +1379,7 @@
         kindPicker(newRem) +
         '<label class="field">What<input name="title" maxlength="120" required placeholder="' + (newRem ? 'e.g. Dentist for Khayla' : 'e.g. Pay school fees') + '"></label>' +
         (newRem ? '' : whoField()) +
+        (newRem || !isAdult() ? '' : starsField(s.stars)) +
         '<label class="field">Day<input type="date" id="due-date" name="due_on" required min="' + todayStr() + '" value="' + tmrw + '"></label>' +
         '<div class="pills"><button type="button" class="pill white" data-act="set-day" data-v="' + tmrw + '">Tomorrow</button>' +
         '<button type="button" class="pill white" data-act="set-day" data-v="' + addDays(todayStr(), 7) + '">In a week</button></div>' +
@@ -1311,6 +1401,7 @@
         '<label class="field">What<input name="title" maxlength="80" required placeholder="e.g. Make your bed" value="' + esc(ch ? ch.title : '') + '"></label>' +
         '<div class="field">For' + peoplePicker(s.people, 'Anyone (up for grabs)') +
           (s.people.length > 1 ? '<span class="muted small">Each of the ' + s.people.length + ' gets it in their own timetable, with their own tick.</span>' : '') + '</div>' +
+        starsField(s.stars) +
         '<div class="field">Parent checks it<div class="pills">' + pickPills('chore-check', [[0, 'No'], [1, 'Yes']], s.check ? 1 : 0) + '</div>' +
           '<span class="muted small">' + (s.check ? 'A kid&#39;s tick earns a star only after a parent taps ✓ Good.' : 'A kid&#39;s tick earns a star straight away.') + '</span></div>' +
         '<div class="field">How often<div class="pills">' + pickPills('chore-repeat', [['weekly', 'Weekly'], ['monthly', 'Monthly']], s.repeat) + '</div></div>' +
@@ -1339,16 +1430,20 @@
       inner = '<h3>' + (mine ? 'Your stars' : esc(kid.display_name) + '&#39;s stars') + '</h3><div class="starbig">★ ' + bal + '</div>' +
         (mine ? '<p class="muted small center">+1 for each chore or task you tick, +2 for a job you grab, +1 bonus for a perfect day.</p>' : '');
       inner += '<h4>Rewards</h4><div class="stack">' + (S.privileges.length ? privilegesSorted().map(function (pv) {
-        var ask = S.requests.filter(function (r) { return r.member_id === kid.id && r.privilege_id === pv.id && r.status === 'pending'; })[0];
+        var ask = S.requests.filter(function (r) { return r.member_id === kid.id && r.privilege_id === pv.id && (r.status === 'pending' || r.status === 'invited'); })[0];
         var right = '';
         if (mine) {
-          right = ask ? '<span class="muted small">Asked' + (ask.starts_at ? ' for ' + rewardSlot(ask) : '') + ' · waiting</span><button class="link small" data-act="cancel-ask" data-id="' + ask.id + '">Cancel</button>'
-            : bal >= pv.stars ? '<button class="btn small-btn" data-act="ask-reward" data-id="' + pv.id + '">Ask for it</button>'
-              : '<span class="muted small">' + (pv.stars - bal) + ' to go</span>';
+          var waitFor = ask ? teamOf(ask).filter(function (x) { return x.status === 'invited'; }).map(function (x) { return x.member_id; }) : [];
+          var need = canTeam(pv) ? splitOf(pv.stars, kidsList().length).mine : pv.stars;   // the least they could pay, sharing with everyone
+          right = ask && ask.status === 'invited' ? '<span class="muted small">' + esc(teamText(ask)) + ' asked you · see Today</span>'
+            : ask ? '<span class="muted small">Asked' + (ask.starts_at ? ' for ' + rewardSlot(ask) : '') + ' · ' +
+                (waitFor.length ? 'waiting for ' + esc(names(waitFor)) : 'waiting for a parent') + '</span><button class="link small" data-act="cancel-ask" data-id="' + ask.id + '">Cancel</button>'
+            : bal >= need ? '<button class="btn small-btn" data-act="ask-reward" data-id="' + pv.id + '">Ask for it</button>'
+              : '<span class="muted small">' + (need - bal) + ' to go</span>';
           var on = S.goal === pv.id;
           right = '<button class="pin' + (on ? ' on' : '') + '" data-act="pin-goal" data-id="' + pv.id + '" aria-pressed="' + on + '" aria-label="' + (on ? 'Stop saving for ' : 'Save for ') + esc(pv.title) + '">' + (on ? '★' : '☆') + '</button>' + right;
         } else if (ask) right = '<span class="muted small">Asked</span>';
-        return '<div class="rrow"><div class="kbody"><span class="kname">' + esc(pv.title) + '</span><span class="m">' + (pv.minutes ? lengthText(pv.minutes) + ' · ' : '') + pv.stars + ' ★</span></div><div class="rright">' + right + '</div></div>';
+        return '<div class="rrow"><div class="kbody"><span class="kname">' + esc(pv.title) + '</span><span class="m">' + (pv.minutes ? lengthText(pv.minutes) + ' · ' : '') + pv.stars + ' ★' + (canTeam(pv) ? ' · team' : '') + '</span></div><div class="rright">' + right + '</div></div>';
       }).join('') : '<div class="empty">' + (isAdult() ? 'No rewards yet. Add some in Family → Rewards.' : 'No rewards yet. Ask a parent to add some.') + '</div>') + '</div>';
       if (mine && S.privileges.length) inner += '<p class="muted small">Tap ☆ to save for a reward. It shows on your Today.</p>';
       if (isAdult()) inner += '<button class="btn white" data-act="give-bonus" data-id="' + kid.id + '">+ Give ' + esc(kid.display_name) + ' bonus stars</button>';
@@ -1357,8 +1452,10 @@
       S.starEvents.forEach(function (e) { if (e.member_id === kid.id) hist.push({ at: e.created_at, text: esc(e.title), n: e.stars }); });
       S.bonus.forEach(function (b) { if (b.member_id === kid.id) hist.push({ at: b.created_at, text: esc(b.reason) + (b.kind === 'manual' ? ' (bonus)' : ''), n: b.stars, bonus: b.kind === 'manual' ? b.id : null }); });
       S.requests.forEach(function (r) {
-        if (r.member_id !== kid.id || r.status === 'pending') return;
-        hist.push({ at: r.decided_at || r.created_at, text: esc(r.title) + (r.starts_at ? ' · ' + rewardSlot(r) : '') + (r.status === 'declined' ? ' (not now)' : r.status === 'undone' ? ' (undone)' : ''), n: r.status === 'approved' ? -r.stars : 0, req: r.status === 'approved' ? r.id : null });
+        if (r.member_id !== kid.id || r.status === 'pending' || r.status === 'invited') return;
+        var mates = r.group_id ? teamOf(r).filter(function (x) { return x.member_id !== kid.id; }).map(function (x) { return x.member_id; }) : [];
+        hist.push({ at: r.decided_at || r.created_at, text: esc(r.title) + (mates.length ? ' · with ' + esc(names(mates)) : '') + (r.starts_at ? ' · ' + rewardSlot(r) : '') +
+          (r.status === 'declined' ? (r.decided_by ? ' (not now)' : ' (called off)') : r.status === 'undone' ? ' (undone)' : ''), n: r.status === 'approved' ? -r.stars : 0, req: r.status === 'approved' ? r.id : null });
       });
       hist.sort(function (a, b) { return b.at.localeCompare(a.at); });
       if (hist.length) {
@@ -1373,18 +1470,31 @@
       var ap = privilegeById(s.id);
       if (!ap) { S.sheet = null; return ''; }
       var tmr = addDays(todayStr(), 1);
+      if (!s.with) s.with = [];
+      var team = canTeam(ap), sp = splitOf(ap.stars, 1 + s.with.length), myBal = starsOf(S.me.id), enough = myBal >= sp.mine;
+      var teamHtml = team ? '<div class="field">Team up with (optional)<div class="pills wrap">' + kidsList().filter(function (k) { return k.id !== S.me.id; }).map(function (k) {
+          var on = s.with.indexOf(k.id) >= 0;
+          return '<button type="button" class="pill' + (on ? ' sel' : ' white') + '" data-act="ask-with" data-v="' + k.id + '" aria-pressed="' + on + '">' + esc(k.display_name) + '</button>';
+        }).join('') + '</div><p class="repeat-sum">' + (s.with.length ? 'You pay ' + sp.mine + ' ★ · ' + esc(names(s.with)) + (s.with.length > 1 ? ' pay ' + sp.each + ' ★ each' : ' pays ' + sp.each + ' ★') : 'You pay all ' + ap.stars + ' ★') +
+          (enough ? '' : ' · you have ' + myBal) + '</p>' +
+          (s.with.length ? '<span class="muted small">They each get asked on their Today. A parent sees it once everyone says yes.</span>' : '') + '</div>' : '';
+      if (!ap.minutes) {
+        inner = '<h3>Ask for ' + esc(ap.title) + '</h3><p>' + ap.stars + ' ★ · team reward</p><form class="stack" data-form="ask" autocomplete="off">' + teamHtml +
+          '<button class="btn"' + (enough ? '' : ' disabled') + '>' + (s.with.length ? 'Ask the team' : 'Ask for it') + '</button></form>';
+      } else
       inner = '<h3>When do you want to start?</h3><p><b>' + esc(ap.title) + '</b> · ' + lengthText(ap.minutes) + ' · ' + ap.stars + ' ★</p>' +
-        '<form class="stack" data-form="ask" autocomplete="off">' +
-        '<button type="button" class="btn white" data-act="ask-now">Now</button>' +
+        '<form class="stack" data-form="ask" autocomplete="off">' + teamHtml +
+        '<button type="button" class="btn white" data-act="ask-now"' + (enough ? '' : ' disabled') + '>Now</button>' +
         '<label class="field">Day<input type="date" id="ask-day" name="day" min="' + todayStr() + '" max="' + addDays(todayStr(), 14) + '" value="' + esc(s.day) + '"></label>' +
         '<div class="pills"><button type="button" class="pill white" data-act="ask-day" data-v="' + todayStr() + '">Today</button>' +
         '<button type="button" class="pill white" data-act="ask-day" data-v="' + tmr + '">Tomorrow</button></div>' +
         '<label class="field">Start time<input type="time" name="time" required value="' + esc(s.time) + '"></label>' +
         '<p class="repeat-sum ask-sum">' + askSummary(ap, s.day, s.time) + '</p>' +
-        '<button class="btn">Ask for it</button></form>';
+        '<button class="btn"' + (enough ? '' : ' disabled') + '>' + (s.with.length ? 'Ask the team' : 'Ask for it') + '</button></form>';
     } else if (s.type === 'privilege') {
       var pv = s.id ? privilegeById(s.id) : null;
       if (s.id && !pv) { S.sheet = null; return ''; }
+      if (!('share' in s)) s.share = !!(pv && pv.shareable);
       inner = '<h3>' + (pv ? 'Change reward' : 'Add a reward') + '</h3><form class="stack" data-form="privilege" data-id="' + (pv ? pv.id : '') + '" autocomplete="off">' +
         '<label class="field">Reward<input name="title" maxlength="60" required placeholder="e.g. 30 min screen time" value="' + esc(pv ? pv.title : '') + '"></label>' +
         '<label class="field">Stars it costs<input name="stars" type="number" inputmode="numeric" min="1" max="999" required value="' + (pv ? pv.stars : '') + '" placeholder="e.g. 10"></label>' +
@@ -1392,6 +1502,10 @@
           return '<option value="' + o[0] + '"' + (String((pv && pv.minutes) || '') === o[0] ? ' selected' : '') + '>' + o[1] + '</option>';
         }).join('') + '</select></label>' +
         '<p class="muted small hint">Timed rewards: the kid picks a start time when asking. It shows on Today with its start and finish, and their phone says when time is up.</p>' +
+        '<div class="field">Kids can team up<div class="pills">' + [[0, 'No'], [1, 'Yes']].map(function (o) {
+          var on = (o[0] === 1) === s.share;
+          return '<button type="button" class="pill' + (on ? ' sel' : ' white') + '" data-act="priv-share" data-v="' + o[0] + '" aria-pressed="' + on + '">' + o[1] + '</button>';
+        }).join('') + '</div><span class="muted small">' + (s.share ? 'Kids can share the cost: one asks and picks who joins, each pays part, and you approve once for everyone.' : 'Each kid pays the whole price.') + '</span></div>' +
         '<button class="btn">' + (pv ? 'Save' : 'Add') + '</button></form>' +
         (pv ? '<button class="btn danger" data-act="delete-privilege" data-id="' + pv.id + '">Delete reward</button>' : '');
     } else if (s.type === 'bonus') {
@@ -1458,6 +1572,29 @@
   }
 
   // ---------- render ----------
+  // ---------- What's new ----------
+  function newsFor(note) {
+    var role = S.me && S.me.role;
+    return note.items.filter(function (it) { return !it.for || it.for === role; });
+  }
+  function newsToShow() {
+    if (S.newsAll) return NOTES;                              // opened from Family: show them all
+    var seen = LS.get('seen', null);
+    if (seen === VERSION) return [];
+    for (var i = 0; i < NOTES.length; i++) if (NOTES[i].v === seen) return NOTES.slice(0, i);
+    return NOTES.slice(0, 1);                                 // never seen any: just the latest
+  }
+  function newsHtml() {
+    if (!S.me) return '';
+    var list = newsToShow().filter(function (n) { return newsFor(n).length; });
+    if (!list.length) return '';
+    return '<div class="news" role="dialog" aria-modal="true" aria-labelledby="news-h"><div class="news-card">' +
+      '<button class="news-x" data-act="close-news" aria-label="Close">&#10005;</button>' +
+      '<h3 id="news-h">What&#39;s new</h3>' + list.map(function (n) {
+        return '<h4>' + esc(n.date) + '</h4><ul>' + newsFor(n).map(function (it) { return '<li>' + it.t + '</li>'; }).join('') + '</ul>';
+      }).join('') + '</div></div>';
+  }
+
   function render() {
     if (S.dragging) { S.renderLater = true; return; }   // redraw once the card is dropped
     var root = document.getElementById('app');
@@ -1496,7 +1633,7 @@
           var toBuy = S.items.filter(function (i) { return !i.checked; }).length;
           var label = t === 'today' ? 'Today' : t === 'chores' ? 'Chores' : t === 'upcoming' ? 'Upcoming' : t === 'shopping' ? 'Shopping' + (toBuy ? ' <span class="badge" aria-label="(' + toBuy + ' to buy)">' + toBuy + '</span>' : '') : 'Family';
           return '<button class="' + (S.tab === t ? 'active' : '') + '" data-act="tab" data-tab="' + t + '">' + label + '</button>';
-        }).join('') + '</div></nav></div>' + sheetHtml();
+        }).join('') + '</div></nav></div>' + sheetHtml() + newsHtml();
     } else {
       html = '<div class="screen"><p class="muted center">Loading…</p></div>';
     }
@@ -1514,6 +1651,104 @@
         try { if (selStart != null) el.setSelectionRange(selStart, selStart); } catch (e) { /* not a text field */ }
       }
     });
+  }
+
+  // ---------- Celebrations (kids only): a confetti pop and "+N ★" when they tick something,
+  // and a big "Perfect day!" when the last thing of the day is done. Drawn in #fx, outside #app,
+  // so re-renders don't cut them short. Calmer (no flying bits) when the phone asks for less motion.
+  var FX_COLORS = {
+    sunny: ['#FFC93C', '#FF8A7A', '#3DCBA8', '#7FB3FF', '#B9A8FF'], midnight: ['#ECEDEF', '#9AA4B2', '#5B6270', '#FFFFFF'],
+    rose: ['#F2B8C8', '#E07A97', '#FFD6A5', '#B8E0D2'], pixel: ['#6CC24A', '#F7D23E', '#E8524A', '#3B82F6'],
+    kawaii: ['#FFB8D6', '#B8E6FF', '#FFF1A8', '#CDB8FF', '#B8F2D8']
+  };
+  function fxLayer() {
+    var l = document.getElementById('fx');
+    if (!l) { l = document.createElement('div'); l.id = 'fx'; l.setAttribute('aria-hidden', 'true'); document.body.appendChild(l); }
+    return l;
+  }
+  function lessMotion() { return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches); }
+  function confettiBit(cls, x, y, color) {
+    var b = document.createElement('span');
+    var shape = S.theme === 'pixel' ? ' sq' : S.theme === 'kawaii' ? ' heart' : S.theme === 'midnight' ? ' dash' : '';
+    b.className = cls + shape;
+    if (shape === ' heart') { b.textContent = '♥'; b.style.color = color; } else b.style.background = color;
+    b.style.left = x + 'px'; b.style.top = y + 'px';
+    return b;
+  }
+  function burst(x, y, n) {
+    if (lessMotion()) return;
+    var layer = fxLayer(), cols = FX_COLORS[S.theme] || FX_COLORS.sunny;
+    for (var i = 0; i < n; i++) {
+      var a = (Math.PI * 2 * i) / n + Math.random() * 0.5, d = 40 + Math.random() * 50;
+      var b = confettiBit('confetti', x, y, cols[i % cols.length]);
+      b.style.setProperty('--dx', Math.round(Math.cos(a) * d) + 'px');
+      b.style.setProperty('--dy', Math.round(Math.sin(a) * d - 20) + 'px');
+      b.style.setProperty('--r', Math.round(Math.random() * 360) + 'deg');
+      layer.appendChild(b);
+      setTimeout(function (el) { return function () { el.remove(); }; }(b), 1000);
+    }
+  }
+  // "+3 ★" rises from the tick and flies into the kid's star count, which gives a little bounce
+  function flyStars(x, y, text) {
+    var layer = fxLayer(), t = document.createElement('span');
+    t.className = 'fx-earn'; t.textContent = text;
+    t.style.left = x + 'px'; t.style.top = y + 'px';
+    layer.appendChild(t);
+    var pill = document.querySelector('.starpill');
+    requestAnimationFrame(function () {
+      requestAnimationFrame(function () {
+        if (pill && !lessMotion()) {
+          var r = pill.getBoundingClientRect();
+          t.style.transform = 'translate(' + (r.left + r.width / 2 - x) + 'px,' + (r.top + r.height / 2 - y) + 'px) translate(-50%,-50%) scale(.5)';
+        } else t.style.transform = 'translate(-50%,-160%)';
+        t.style.opacity = '0';
+      });
+    });
+    setTimeout(function () {
+      t.remove();
+      var p2 = document.querySelector('.starpill');
+      if (p2) { p2.classList.remove('bump'); void p2.offsetWidth; p2.classList.add('bump'); }
+    }, 950);
+  }
+  function celebrateTick(rect, stars, waiting) {
+    var x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+    burst(x, y, waiting ? 8 : 16);
+    flyStars(x, y, waiting ? 'Sent to a parent ✓' : '+' + stars + ' ★');
+    if (navigator.vibrate) { try { navigator.vibrate(20); } catch (e) { /* not allowed */ } }
+  }
+  function celebrateDay() {
+    var layer = fxLayer();
+    var old = document.querySelector('.fx-day'); if (old) old.remove();
+    var box = document.createElement('div');
+    box.className = 'fx-day';
+    box.innerHTML = '<div class="fx-msg"><div class="fx-big">★</div><div class="fx-title">Perfect day!</div>' +
+      '<div class="fx-sub">You did everything today. Your bonus star comes after midnight.</div></div>';
+    box.setAttribute('role', 'status');
+    document.body.appendChild(box);
+    if (!lessMotion()) {
+      var cols = FX_COLORS[S.theme] || FX_COLORS.sunny, w = window.innerWidth;
+      for (var i = 0; i < 70; i++) {
+        var b = confettiBit('fall', Math.random() * w, -20, cols[i % cols.length]);
+        b.style.animationDelay = Math.round(Math.random() * 900) + 'ms';
+        b.style.animationDuration = (1800 + Math.round(Math.random() * 1200)) + 'ms';
+        b.style.setProperty('--sway', Math.round(Math.random() * 80 - 40) + 'px');
+        layer.appendChild(b);
+        setTimeout(function (el) { return function () { el.remove(); }; }(b), 4200);
+      }
+    }
+    function close() { box.classList.add('out'); setTimeout(function () { box.remove(); }, 300); }
+    box.addEventListener('click', close);
+    setTimeout(close, 3500);
+    if (navigator.vibrate) { try { navigator.vibrate([30, 60, 30]); } catch (e) { /* not allowed */ } }
+  }
+  // wrap a kid's tick: celebrate it, and the whole day when this was the last thing
+  function withCelebration(el, stars, waiting, doTick) {
+    var rect = el.getBoundingClientRect();
+    var before = todayModel();
+    doTick();
+    celebrateTick(rect, stars, waiting);
+    var after = todayModel();
+    if (after.total && after.done === after.total && before.done < before.total) setTimeout(celebrateDay, 700);
   }
 
   // ---------- actions ----------
@@ -1570,7 +1805,9 @@
       var x = S.tasks.filter(function (t) { return t.id === id; })[0];
       if (!x) return;
       if (el.getAttribute('data-close')) S.sheet = null;
-      queue({ table: 'tasks', kind: 'update', id: id, patch: { status: x.status === 'done' ? 'open' : 'done' } });
+      var tick = function () { queue({ table: 'tasks', kind: 'update', id: id, patch: { status: x.status === 'done' ? 'open' : 'done' } }); };
+      if (isKid() && x.status !== 'done' && x.assignee_id === S.me.id) withCelebration(el, taskStars(x), false, tick);
+      else tick();
     },
     'grab': function (el) {
       var gx = S.tasks.filter(function (t) { return t.id === el.getAttribute('data-id'); })[0];
@@ -1589,11 +1826,19 @@
       var c = choreById(el.getAttribute('data-id')), d = el.getAttribute('data-d');
       if (!c || !canTick(c) || d > todayStr()) return;
       var tk = choreTick(c, d);
-      if (tk) queue({ table: 'chore_done', kind: 'update', id: tk.id, patch: { done: !tk.done } });
-      else {
-        var row = { id: uuid(), household_id: S.hh.id, chore_id: c.id, on_date: tickKey(c, d), done: true };
-        queue({ table: 'chore_done', kind: 'insert', id: row.id, row: row });
+      var tick = function () {
+        if (tk) queue({ table: 'chore_done', kind: 'update', id: tk.id, patch: { done: !tk.done } });
+        else {
+          var row = { id: uuid(), household_id: S.hh.id, chore_id: c.id, on_date: tickKey(c, d), done: true };
+          queue({ table: 'chore_done', kind: 'insert', id: row.id, row: row });
+        }
+      };
+      if (!(tk && tk.done)) {                  // stay in place a moment so the tick (and celebration) shows, then fold
+        S.justDone[c.id] = true;
+        setTimeout(function () { delete S.justDone[c.id]; render(); }, 1600);
       }
+      if (isKid() && !(tk && tk.done)) withCelebration(el, choreStars(c), !!c.needs_check, tick);
+      else tick();
     },
     'new-chore': function () {
       if (!isAdult()) return;
@@ -1604,7 +1849,7 @@
     'edit-chore': function (el) {
       var c = choreById(el.getAttribute('data-id'));
       if (!c || !isAdult()) return;
-      S.sheet = { type: 'chore', id: c.id, days: c.days.slice(), repeat: c.repeat || 'weekly', check: !!c.needs_check,
+      S.sheet = { type: 'chore', id: c.id, days: c.days.slice(), repeat: c.repeat || 'weekly', check: !!c.needs_check, stars: c.stars || null,
         people: groupOf(S.chores, c).map(function (g) { return g.member_id; }).filter(function (v) { return v; }),
         week: c.month_week == null ? 1 : c.month_week, every: c.every_months || 1 }; render();
     },
@@ -1643,15 +1888,33 @@
     'ask-reward': function (el) {
       var pv = privilegeById(el.getAttribute('data-id'));
       if (!pv) return;
-      if (pv.minutes) { S.sheet = { type: 'ask', id: pv.id, day: todayStr(), time: nextQuarter() }; render(); return; }
+      if (pv.minutes || canTeam(pv)) { S.sheet = { type: 'ask', id: pv.id, day: todayStr(), time: nextQuarter(), with: [] }; render(); return; }
       el.disabled = true;
       sendAsk(pv.id, null);
     },
-    'ask-now': function () { sendAsk(S.sheet.id, new Date().toISOString()); },
+    'ask-now': function () { sendAsk(S.sheet.id, new Date().toISOString(), S.sheet.with); },
+    'ask-with': function (el) {
+      var v = el.getAttribute('data-v'), w = S.sheet.with, i = w.indexOf(v);
+      if (i >= 0) w.splice(i, 1); else w.push(v);
+      render();
+    },
+    'share-answer': function (el) {
+      if (!S.online) { toast('You need to be online for that.'); return; }
+      var yes = el.getAttribute('data-v') === '1';
+      el.disabled = true;
+      sb.rpc('answer_share', { p_request: el.getAttribute('data-id'), p_yes: yes }).then(function (r) {
+        if (r.error) { toast(r.error.message); render(); return; }
+        toast(yes ? 'You\'re in! A parent will see it once everyone says yes.' : 'Okay, it\'s called off.');
+        refreshRequests();
+      });
+    },
+    'priv-share': function (el) { S.sheet.share = el.getAttribute('data-v') === '1'; render(); },
     'ask-day': function (el) { var d = document.getElementById('ask-day'); if (d) { d.value = el.getAttribute('data-v'); S.sheet.day = d.value; updateAskSum(); } },
     'cancel-ask': function (el) {
       if (!S.online) { toast('You need to be online for that.'); return; }
-      sb.from('star_requests').delete().eq('id', el.getAttribute('data-id')).then(function (r) {
+      var cr = S.requests.filter(function (r) { return r.id === el.getAttribute('data-id'); })[0];
+      (cr && cr.group_id ? sb.rpc('answer_share', { p_request: cr.id, p_yes: false })     // a team ask is called off for everyone
+        : sb.from('star_requests').delete().eq('id', el.getAttribute('data-id'))).then(function (r) {
         if (r.error) toast(r.error.message); refreshRequests();
       });
     },
@@ -1708,6 +1971,7 @@
       refreshStars();
       toast('Bonus removed.');
     },
+    'pick-stars': function (el) { var v = el.getAttribute('data-v'); S.sheet.stars = v ? Number(v) : null; render(); },
     'chore-check': function (el) { S.sheet.check = el.getAttribute('data-v') === '1'; render(); },
     'up-tab': function (el) { S.upTab = el.getAttribute('data-v'); LS.set('upTab', S.upTab); render(); },
     'task-kind': function (el) { S.sheet.kind = el.getAttribute('data-v'); render(); },
@@ -1728,6 +1992,7 @@
     },
     'set-day': function (el) { var d = document.getElementById('due-date'); if (d) d.value = el.getAttribute('data-v'); },
     'toggle-earlier': function () { S.showEarlier = !S.showEarlier; render(); },
+    'toggle-done-chores': function () { S.showDoneChores = !S.showDoneChores; render(); },
     'for': function (el) { S.forWho = el.getAttribute('data-id') || null; render(); },
     'quick': function (el) { addTask(el.getAttribute('data-title')); toast('Added "' + el.getAttribute('data-title') + '"'); },
     'toggle-item': function (el) {
@@ -1796,6 +2061,8 @@
       });
     },
     'edit-household': function () { S.sheet = { type: 'household' }; render(); },
+    'close-news': function () { LS.set('seen', VERSION); S.newsAll = false; render(); },
+    'open-news': function () { S.newsAll = true; render(); },
     'close-sheet': function (el, ev) { if (el.classList.contains('scrim') && ev.target !== el) return; S.sheet = null; render(); },
     'push-on': enablePush,
     'push-test': function () {
@@ -1846,12 +2113,14 @@
       if (isRem && !dueOn) return;
       var remindAt = remindAtFor(e.remind.value, dueOn, time, x.remind_at);
       var people = isRem ? [] : S.sheet.people.slice();
+      var starV = S.sheet.stars || null;
       S.sheet = null;
       var shared = {
         title: e.title.value.trim(), is_reminder: isRem, due_on: dueOn,
         due_time: time, remind_at: remindAt || null, notes: e.notes.value.trim() || null
       };
       if (isRem) shared.status = 'open';             // reminders are never ticked
+      if (isAdult()) shared.stars = isRem ? null : starV;   // the database ignores a kid's value anyway
       queueMany(syncGroup('tasks', 'assignee_id', groupOf(S.tasks, x), people, shared, { status: 'open' }, true));
       if (remindAt === undefined) toast('That reminder time has already passed, so no reminder was set.');
     },
@@ -1868,6 +2137,7 @@
         title: title, is_reminder: isRem, status: 'open',
         due_on: dueOn, due_time: time, remind_at: remindAt || null, notes: e.notes.value.trim() || null
       };
+      if (isAdult() && !isRem && S.sheet.stars) shared.stars = S.sheet.stars;
       S.sheet = null;
       S.upTab = isRem ? 'reminders' : 'tasks'; LS.set('upTab', S.upTab);   // show the list it went into
       queueMany(syncGroup('tasks', 'assignee_id', [], people, shared));
@@ -1884,7 +2154,7 @@
       var monthly = S.sheet.repeat === 'monthly';
       var fields = { title: title, days: days, due_time: e.due_time.value || null,
         repeat: monthly ? 'monthly' : 'weekly', month_week: monthly ? S.sheet.week : null, every_months: monthly ? S.sheet.every : 1,
-        needs_check: !!S.sheet.check };
+        needs_check: !!S.sheet.check, stars: S.sheet.stars || null };
       var people = S.sheet.people.slice();
       var c = id ? choreById(id) : null;
       var copies = c ? groupOf(S.chores, c) : [];
@@ -1898,11 +2168,13 @@
       toast(id ? 'Saved.' : 'Chore added.');
     },
     'ask': function (f) {
+      var apv = privilegeById(S.sheet.id);
+      if (apv && !apv.minutes) { sendAsk(apv.id, null, S.sheet.with); return; }
       var day = f.elements.day.value, time = f.elements.time.value;
       if (!day || !time) { toast('Pick a day and a start time.'); return; }
       var at = remindBase(day, time);
       if (at.getTime() < Date.now() - 5 * 60000) { toast('That time has passed. Pick a later one, or tap Now.'); return; }
-      sendAsk(S.sheet.id, at.toISOString());
+      sendAsk(S.sheet.id, at.toISOString(), S.sheet.with);
     },
     'privilege': function (f) {
       var id = f.getAttribute('data-id');
@@ -1910,10 +2182,11 @@
       var stars = Math.round(Number(f.elements.stars.value));
       if (!title) return;
       if (!(stars >= 1 && stars <= 999)) { toast('Stars: a number from 1 to 999.'); return; }
+      var shareable = !!S.sheet.share;
       S.sheet = null;
       var minutes = Number(f.elements.minutes.value) || null;
-      if (id) queue({ table: 'privileges', kind: 'update', id: id, patch: { title: title, stars: stars, minutes: minutes } });
-      else { var row = { id: uuid(), household_id: S.hh.id, title: title, stars: stars, minutes: minutes }; queue({ table: 'privileges', kind: 'insert', id: row.id, row: row }); }
+      if (id) queue({ table: 'privileges', kind: 'update', id: id, patch: { title: title, stars: stars, minutes: minutes, shareable: shareable } });
+      else { var row = { id: uuid(), household_id: S.hh.id, title: title, stars: stars, minutes: minutes, shareable: shareable }; queue({ table: 'privileges', kind: 'insert', id: row.id, row: row }); }
       toast(id ? 'Saved.' : 'Reward added.');
     },
     'bonus': function (f) {
@@ -1986,6 +2259,7 @@
     },
     'join': function (f) {
       var code = f.elements.code.value;
+      LS.set('seen', VERSION);
       busy(true);
       var ensure = S.session ? Promise.resolve() : sb.auth.signInAnonymously().then(function (r) {
         if (r.error) throw new Error(r.error.message + ' (A parent may need to switch on anonymous sign-ins in Supabase.)');
@@ -2000,6 +2274,7 @@
       });
     },
     'create': function (f) {
+      LS.set('seen', VERSION);
       busy(true);
       sb.rpc('create_household', { p_name: f.elements.hh.value, p_display_name: f.elements.me.value, p_color: COLORS[1] })
         .then(dbErr).then(function () { S.busy = false; return loadData(); })
@@ -2087,7 +2362,7 @@
   });
   function updateAskSum() {
     var f = document.querySelector('form[data-form=ask]'), pv = S.sheet && S.sheet.type === 'ask' && privilegeById(S.sheet.id);
-    if (!f || !pv) return;
+    if (!f || !pv || !f.elements.day) return;
     S.sheet.day = f.elements.day.value; S.sheet.time = f.elements.time.value;
     var el = f.querySelector('.ask-sum'); if (el) el.textContent = askSummary(pv, S.sheet.day, S.sheet.time);
   }
